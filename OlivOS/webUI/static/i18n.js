@@ -50,6 +50,8 @@
       '只需将技术方法应用': 'Just apply the technical method',
       '打破惯性，领先半步': 'Break the pattern. Stay a step ahead.',
       '加入光荣的进化': 'Join the glorious evolution',
+      '论坛': 'Forum',
+      '在网页中打开': 'Open in browser',
       '插件': 'Plugins',
       '侧边栏': 'Sidebar',
       '关闭侧边栏': 'Close sidebar',

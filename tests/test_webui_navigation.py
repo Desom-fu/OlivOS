@@ -1017,6 +1017,138 @@ def test_notification_page_records_history_and_supports_clear(browser):
 
 
 @pytest.mark.browser
+def test_notification_badge_is_inline_when_expanded_and_compact_corner_when_collapsed(browser):
+    driver = browser.driver
+    set_viewport(browser, 1280, 820)
+    driver.execute_script("localStorage.removeItem('olivos.webui.notifications')")
+    driver.refresh()
+    browser.wait.until(lambda _: browser.find('#shell').is_displayed())
+    driver.execute_script("setSidebarCollapsed(false, false); notify('一'); notify('二')")
+
+    expanded = driver.execute_script("""
+        const btn = document.querySelector('#navigation [data-page="notifications"]');
+        const icon = btn.querySelector('.nav-icon').getBoundingClientRect();
+        const label = btn.querySelector('.nav-label').getBoundingClientRect();
+        const badgeEl = document.getElementById('notification-badge');
+        const badge = badgeEl.getBoundingClientRect();
+        const style = getComputedStyle(badgeEl);
+        return {
+          position: style.position,
+          iconMidY: (icon.top + icon.bottom) / 2,
+          badgeMidY: (badge.top + badge.bottom) / 2,
+          badgeLeft: badge.left,
+          labelRight: label.right,
+          text: badgeEl.textContent,
+        };
+    """)
+    assert expanded['text'] == '2', expanded
+    assert expanded['position'] == 'static', expanded
+    assert abs(expanded['badgeMidY'] - expanded['iconMidY']) <= 1.5, expanded
+    assert expanded['badgeLeft'] >= expanded['labelRight'] - 0.5, expanded
+
+    driver.execute_script("setSidebarCollapsed(true, false)")
+    browser.wait.until(lambda _: driver.execute_script(
+        "return getComputedStyle(document.getElementById('notification-badge')).position === 'absolute'"))
+    def measure_collapsed():
+        return driver.execute_script("""
+            const btn = document.querySelector('#navigation [data-page="notifications"]');
+            const btnRect = btn.getBoundingClientRect();
+            const icon = btn.querySelector('.nav-icon').getBoundingClientRect();
+            const badgeEl = document.getElementById('notification-badge');
+            const badge = badgeEl.getBoundingClientRect();
+            const overlapW = Math.max(0, Math.min(icon.right, badge.right) - Math.max(icon.left, badge.left));
+            const overlapH = Math.max(0, Math.min(icon.bottom, badge.bottom) - Math.max(icon.top, badge.top));
+            const iconArea = icon.width * icon.height;
+            return {
+              text: badgeEl.textContent,
+              inside: badge.left >= btnRect.left - 0.5 && badge.top >= btnRect.top - 0.5 &&
+                badge.right <= btnRect.right + 0.5 && badge.bottom <= btnRect.bottom + 0.5,
+              overlapRatio: iconArea > 0 ? (overlapW * overlapH) / iconArea : 1,
+              width: badge.width,
+              height: badge.height,
+            };
+        """)
+
+    collapsed = measure_collapsed()
+    assert collapsed['inside'], collapsed
+    assert collapsed['overlapRatio'] < 0.1, collapsed
+
+    driver.execute_script("""
+        for (let i = 0; i < 105; i++) recordNotification('n-' + i, 'info', 'dashboard');
+    """)
+    collapsed_99 = measure_collapsed()
+    assert collapsed_99['text'] == '99+', collapsed_99
+    assert collapsed_99['inside'], collapsed_99
+    assert collapsed_99['overlapRatio'] < 0.15, collapsed_99
+    driver.execute_script("setSidebarCollapsed(false, false)")
+
+
+@pytest.mark.browser
+def test_forum_page_sits_above_plugins_and_embeds_sandboxed_forum(browser):
+    driver = browser.driver
+    order = driver.execute_script("""
+        return [...document.querySelectorAll('#navigation button[data-page]')].map((b) => b.dataset.page);
+    """)
+    assert order.index('forum') + 1 == order.index('plugins'), order
+    assert driver.execute_script("return document.querySelector('#forum-frame-container iframe') === null")
+
+    # 离线测试环境下拦截外部跳转，仅验证 iframe 与外部链接属性。
+    driver.execute_script("""
+        const container = document.getElementById('forum-frame-container');
+        const origAppend = container.append.bind(container);
+        container.append = (...nodes) => {
+          for (const node of nodes) {
+            if (node instanceof HTMLIFrameElement) {
+              node.dataset.expectedSrc = node.getAttribute('src') || '';
+              node.setAttribute('src', 'about:blank');
+            }
+          }
+          return origAppend(...nodes);
+        };
+    """)
+    browser.click('#navigation [data-page="forum"]')
+    browser.wait.until(lambda _: driver.execute_script('return state.page === "forum"'))
+    info = driver.execute_script("""
+        const section = document.getElementById('forum');
+        const link = document.getElementById('forum-open-external');
+        const frame = document.querySelector('#forum-frame-container iframe');
+        return {
+          title: document.getElementById('page-title').textContent,
+          visible: !section.hidden,
+          href: link.getAttribute('href'),
+          target: link.getAttribute('target'),
+          rel: link.getAttribute('rel'),
+          linkText: link.textContent.trim(),
+          frameSrc: frame ? frame.dataset.expectedSrc : '',
+          frameTitle: frame ? frame.title : '',
+          frameSandbox: frame ? frame.getAttribute('sandbox') : '',
+          frameHeight: frame ? frame.getBoundingClientRect().height : 0,
+        };
+    """)
+    assert info['title'] == '论坛', info
+    assert info['visible'] is True, info
+    assert info['href'] == 'https://forum.olivos.run/', info
+    assert info['target'] == '_blank', info
+    assert 'noopener' in info['rel'] and 'noreferrer' in info['rel'], info
+    assert info['linkText'] == '在网页中打开', info
+    assert info['frameSrc'] == 'https://forum.olivos.run/', info
+    assert info['frameTitle'] == '论坛', info
+    assert 'allow-scripts' in info['frameSandbox'] and 'allow-same-origin' in info['frameSandbox'], info
+    assert info['frameHeight'] >= 260, info
+
+    driver.execute_script("window.OlivOSI18N.setLanguage('en-US')")
+    en_info = driver.execute_script("""
+        return {
+          navLabel: document.querySelector('#navigation [data-page="forum"] .nav-label').textContent,
+          linkText: document.getElementById('forum-open-external').textContent.trim(),
+          frameTitle: document.querySelector('#forum-frame-container iframe').title,
+        };
+    """)
+    assert en_info == {'navLabel': 'Forum', 'linkText': 'Open in browser', 'frameTitle': 'Forum'}, en_info
+    driver.execute_script("window.OlivOSI18N.setLanguage('zh-CN')")
+
+
+@pytest.mark.browser
 def test_notification_cards_and_toasts_use_inset_accent_bars(browser):
     driver = browser.driver
     driver.execute_script("localStorage.removeItem('olivos.webui.notifications')")
@@ -6347,6 +6479,48 @@ def test_mobile_sidebar_swipe_navigation_still_accepts_touch_tap(browser, qr_dev
 
 
 @pytest.mark.browser
+def test_mobile_sidebar_swipe_open_closes_on_single_backdrop_tap(browser, qr_device):
+    script = browser.driver.execute_script
+    y = script('return document.getElementById("dashboard").getBoundingClientRect().top + 24')
+    width = script('return document.getElementById("sidebar").getBoundingClientRect().width')
+    # 在遮罩可见区下方放一个探针按钮，验证单次轻点遮罩立刻关闭且绝不穿透。
+    tx, ty = script("""
+        const sbWidth = document.getElementById('sidebar').getBoundingClientRect().width;
+        const x = Math.round(sbWidth + (window.innerWidth - sbWidth) / 2);
+        const btn = document.createElement('button');
+        btn.id = 'swipe-backdrop-probe';
+        btn.type = 'button';
+        btn.textContent = 'probe';
+        btn.style.cssText = `position:fixed;left:${x - 24}px;top:120px;width:48px;height:48px;z-index:5;`;
+        btn.addEventListener('click', () => { window._underBackdropClicked = true; });
+        document.body.append(btn);
+        return [x, 144];
+    """)
+    try:
+        for trial in range(3):
+            drawer_touch(browser, 'touchStart', 72, y)
+            drawer_touch(browser, 'touchMove', 120, y + 6)
+            browser.wait.until(lambda _: script(
+                'return document.getElementById("sidebar").getBoundingClientRect().right') > 20)
+            drawer_touch(browser, 'touchMove', 230, y + 12)
+            drawer_touch(browser, 'touchEnd')
+            browser.wait.until(lambda _: script(
+                'return document.getElementById("shell").dataset.sidebarOpen === "true" && '
+                'document.getElementById("sidebar").getBoundingClientRect().right >= arguments[0] - 1',
+                width))
+            assert script('return document.elementFromPoint(arguments[0], arguments[1])?.id', tx, ty) == 'sidebar-backdrop'
+            script('window._underBackdropClicked = false')
+            drawer_touch(browser, 'touchStart', tx, ty)
+            drawer_touch(browser, 'touchEnd')
+            browser.wait.until(lambda _: script(
+                'return document.getElementById("shell").dataset.sidebarOpen === "false" && '
+                'document.getElementById("sidebar").getBoundingClientRect().right <= 0'))
+            assert script('return window._underBackdropClicked') is False, trial
+    finally:
+        script('document.getElementById("swipe-backdrop-probe")?.remove()')
+
+
+@pytest.mark.browser
 @pytest.mark.parametrize('hold', [0.015, 0.25], ids=['quick', 'held'])
 def test_mobile_sidebar_swipe_commits_short_flick_but_not_held_drag(browser, qr_device, hold):
     script = browser.driver.execute_script
@@ -6690,12 +6864,12 @@ def test_standalone_mode_uses_top_safe_area(navigation_host, tmp_path):
 
 @pytest.mark.browser
 def test_sidebar_orders_performance_between_logs_and_terminals(browser):
-    # 主导航保持“仪表盘、账号、日志、通知、性能、主题、终端、插件”的顺序。
+    # 主导航保持“仪表盘、账号、日志、通知、性能、主题、终端、论坛、插件”的顺序。
     assert browser.driver.execute_script("""
         return [...document.querySelectorAll('#navigation [data-page]')]
           .map((node) => node.dataset.page);
     """) == [
-        'dashboard', 'accounts', 'logs', 'notifications', 'performance', 'themes', 'terminals', 'plugins',
+        'dashboard', 'accounts', 'logs', 'notifications', 'performance', 'themes', 'terminals', 'forum', 'plugins',
     ]
 
 
@@ -9220,9 +9394,9 @@ def test_desktop_sidebar_plugin_list_stays_reachable_across_viewport_heights(bro
     if height <= 600:
         assert metrics['boxScroll'], (height, metrics)
     elif height >= 900:
-        # 新增通知与主题两个导航项后，900px 桌面视口允许中段出现不超过两个导航项高度的滚动；
+        # 新增通知、主题与论坛导航项后，900px 桌面视口允许中段出现不超过三个导航项高度的滚动；
         # 页脚固定、最后入口可达与无内嵌双滚动条仍由上面的断言保证。
-        assert metrics['boxOverflow'] <= 100, (height, metrics['boxOverflow'])
+        assert metrics['boxOverflow'] <= 150, (height, metrics['boxOverflow'])
 
     if height in (420, 561):
         browser.click('#plugin-navigation-toggle')
@@ -9241,8 +9415,8 @@ def test_desktop_sidebar_plugin_list_stays_reachable_across_viewport_heights(bro
         browser.click('#plugin-navigation-toggle')
         assert collapsed['headPreserved'] and collapsed['noOverlap'], (height, collapsed)
         if height == 561:
-            # 折叠插件列表后原本刚好放下；新增通知与主题导航项后允许两个导航项高度的滚动。
-            assert collapsed['overflow'] <= 100, (height, collapsed['overflow'])
+            # 折叠插件列表后原本刚好放下；新增通知、主题与论坛导航项后允许三个导航项高度的滚动。
+            assert collapsed['overflow'] <= 150, (height, collapsed['overflow'])
 
 
 @pytest.mark.browser
