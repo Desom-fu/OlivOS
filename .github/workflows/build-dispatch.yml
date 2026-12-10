@@ -1,4 +1,4 @@
-name: Build Dispatch
+name: Build Dispatch (direct)
 on:
   workflow_dispatch:
     inputs:
@@ -10,17 +10,6 @@ on:
           - windows-2025
           - windows-11-arm
           - windows-latest
-          - ubuntu-22.04
-          - ubuntu-24.04
-          - ubuntu-latest
-          - macos-14-large
-          - macos-15
-          - macos-15-intel
-          - macos-15-xlarge
-          - macos-latest
-          - macos-latest-large
-          - macos-latest-xl
-          - macos-26-intel
         default: windows-latest
       python-version:
         required: true
@@ -28,41 +17,12 @@ on:
         options:
           - '3.7.5'
           - '3.9'
-          - '3.10.8'
           - '3.10'
-          - '3.11.0'
           - '3.11'
           - '3.12'
           - '3.13'
           - '3.14'
-          - '3.15'
-          - 'pypy3.9'
-          - 'pypy3.10'
-          - 'pypy3.11'
-          - 'pypy3.12'
-          - 'pypy3.13'
-          - 'pypy3.14'
-        default: '3.11.0'
-      arch:
-        required: true
-        type: choice
-        options:
-          - amd64
-          - '386'
-          - arm64
-        default: amd64
-      python-arch:
-        required: true
-        type: choice
-        options:
-          - x64
-          - x86
-          - arm64
-        default: x64
-      freethreaded:
-        required: false
-        type: boolean
-        default: false
+        default: '3.11'
       build-type:
         required: true
         type: choice
@@ -71,60 +31,21 @@ on:
           - nuitka
           - pack
         default: pyinstaller
-      debug: 
+      debug:
         required: false
         type: boolean
         default: false
 
 jobs:
-  lint:
-    uses: ./.github/workflows/lint.yml
-
-  test:
-    needs: lint
-    uses: ./.github/workflows/test.yml
-    permissions:
-      actions: read
-      contents: read
-
   build-windows:
-    needs: test
     uses: ./.github/workflows/build-task-windows.yml
     with:
-      name: OlivOS-Win
+      name: OlivOS-Win-Direct
       enable: true
       runs-on: ${{ inputs.runs-on }}
       python-version: ${{ inputs.python-version }}
-      arch: ${{ inputs.arch }}
-      python-arch: ${{ inputs.python-arch }}
-      freethreaded: ${{ inputs.freethreaded }}
-      build-type: ${{ inputs.build-type }}
-      debug: ${{ inputs.debug }}
-
-  build-linux:
-    needs: test
-    uses: ./.github/workflows/build-task-linux.yml
-    with:
-      name: OlivOS-Linux
-      enable: true
-      runs-on: ${{ inputs.runs-on }}
-      python-version: ${{ inputs.python-version }}
-      arch: ${{ inputs.arch }}
-      python-arch: ${{ inputs.python-arch }}
-      freethreaded: ${{ inputs.freethreaded }}
-      build-type: ${{ inputs.build-type }}
-      debug: ${{ inputs.debug }}
-
-  build-macos:
-    needs: test
-    uses: ./.github/workflows/build-task-macos.yml
-    with:
-      name: OlivOS-MacOS
-      enable: true
-      runs-on: ${{ inputs.runs-on }}
-      python-version: ${{ inputs.python-version }}
-      arch: ${{ inputs.arch }}
-      python-arch: ${{ inputs.python-arch }}
-      freethreaded: ${{ inputs.freethreaded }}
+      arch: amd64
+      python-arch: x64
+      freethreaded: false
       build-type: ${{ inputs.build-type }}
       debug: ${{ inputs.debug }}
