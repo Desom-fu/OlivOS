@@ -1,0 +1,51 @@
+name: Build Direct (no lint/test)
+on:
+  workflow_dispatch:
+    inputs:
+      runs-on:
+        required: true
+        type: choice
+        options:
+          - windows-2022
+          - windows-2025
+          - windows-11-arm
+          - windows-latest
+        default: windows-latest
+      python-version:
+        required: true
+        type: choice
+        options:
+          - '3.7.5'
+          - '3.9'
+          - '3.10'
+          - '3.11'
+          - '3.12'
+          - '3.13'
+          - '3.14'
+        default: '3.11'
+      build-type:
+        required: true
+        type: choice
+        options:
+          - pyinstaller
+          - nuitka
+          - pack
+        default: pyinstaller
+      debug:
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  build-windows:
+    uses: ./.github/workflows/build-task-windows.yml
+    with:
+      name: OlivOS-Win-Direct
+      enable: true
+      runs-on: ${{ inputs.runs-on }}
+      python-version: ${{ inputs.python-version }}
+      arch: amd64
+      python-arch: x64
+      freethreaded: false
+      build-type: ${{ inputs.build-type }}
+      debug: ${{ inputs.debug }}
