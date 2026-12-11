@@ -107,26 +107,6 @@ jobs:
             build-type: pyinstaller
             debug: true
           
-          - name: OlivOS-Win64-cpy-3-14-release
-            enable: true
-            runs-on: windows-latest
-            python-version: '3.14'
-            arch: amd64
-            python-arch: x64
-            freethreaded: true
-            build-type: pyinstaller
-            debug: false
-
-          - name: OlivOS-Win64-cpy-3-14-debug
-            enable: true
-            runs-on: windows-latest
-            python-version: '3.14'
-            arch: amd64
-            python-arch: x64
-            freethreaded: true
-            build-type: pyinstaller
-            debug: true
-
           - name: OlivOS-Win64-cpy-3-11-0-nuitka
             enable: true
             runs-on: windows-latest
@@ -155,16 +135,6 @@ jobs:
             python-arch: x64
             freethreaded: false
             build-type: nuitka-cli
-            debug: false
-
-          - name: OlivOS-Win64-cpy-3-14-nuitka
-            enable: true
-            runs-on: windows-latest
-            python-version: '3.14'
-            arch: amd64
-            python-arch: x64
-            freethreaded: true
-            build-type: nuitka
             debug: false
 
           - name: OlivOS-Win64-cpy-3-11-0-pack
