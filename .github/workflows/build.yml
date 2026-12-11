@@ -1,27 +1,16 @@
-name: Build
+name: Full Build (no functional tests)
 on:
   push:
-    branches: [ main, dev ]
-    tags:
-      - '*.*.*'
-      - '*.*.*-*.*'
-  pull_request:
-    branches: [ main, dev ]
-  merge_group:
+    branches: [build/cross-platform-self-update-no-test]
+
+permissions:
+  contents: read
 
 jobs:
   lint:
     uses: ./.github/workflows/lint.yml
 
-  test:
-    needs: all-lint-success
-    uses: ./.github/workflows/test.yml
-    permissions:
-      actions: read
-      contents: read
-
   build-windows-publish:
-    needs: all-test-success
     uses: ./.github/workflows/build-task-windows.yml
     strategy:
       fail-fast: false 
@@ -83,14 +72,13 @@ jobs:
       release-platform: ${{ matrix.release-platform }}
 
   build-windows:
-    needs: all-test-success
     uses: ./.github/workflows/build-task-windows.yml
     strategy:
       fail-fast: false 
       matrix:
         include:
           - name: OlivOS-Win64-cpy-3-11-0-release
-            enable: false
+            enable: true
             runs-on: windows-latest
             python-version: '3.11.0'
             arch: amd64
@@ -100,7 +88,7 @@ jobs:
             debug: false
 
           - name: OlivOS-Win64-cpy-3-11-0-debug
-            enable: false
+            enable: true
             runs-on: windows-latest
             python-version: '3.11.0'
             arch: amd64
@@ -120,7 +108,7 @@ jobs:
             debug: true
           
           - name: OlivOS-Win64-cpy-3-14-release
-            enable: false
+            enable: true
             runs-on: windows-latest
             python-version: '3.14'
             arch: amd64
@@ -130,7 +118,7 @@ jobs:
             debug: false
 
           - name: OlivOS-Win64-cpy-3-14-debug
-            enable: false
+            enable: true
             runs-on: windows-latest
             python-version: '3.14'
             arch: amd64
@@ -140,7 +128,7 @@ jobs:
             debug: true
 
           - name: OlivOS-Win64-cpy-3-11-0-nuitka
-            enable: false
+            enable: true
             runs-on: windows-latest
             python-version: '3.11.0'
             arch: amd64
@@ -170,7 +158,7 @@ jobs:
             debug: false
 
           - name: OlivOS-Win64-cpy-3-14-nuitka
-            enable: false
+            enable: true
             runs-on: windows-latest
             python-version: '3.14'
             arch: amd64
@@ -180,7 +168,7 @@ jobs:
             debug: false
 
           - name: OlivOS-Win64-cpy-3-11-0-pack
-            enable: false
+            enable: true
             runs-on: windows-latest
             python-version: '3.11.0'
             arch: amd64
@@ -200,7 +188,7 @@ jobs:
             debug: false
 
           - name: OlivOS-Win64-pypy-3-11-pack
-            enable: false
+            enable: true
             runs-on: windows-latest
             python-version: 'pypy3.11'
             arch: amd64
@@ -270,7 +258,6 @@ jobs:
       debug: ${{ matrix.debug }}
 
   build-linux-publish:
-    needs: all-test-success
     uses: ./.github/workflows/build-task-linux.yml
     strategy:
       fail-fast: false 
@@ -318,7 +305,6 @@ jobs:
       release-platform: ${{ matrix.release-platform }}
 
   build-linux:
-    needs: all-test-success
     uses: ./.github/workflows/build-task-linux.yml
     strategy:
       fail-fast: false 
@@ -344,11 +330,8 @@ jobs:
             build-type: pack
             debug: false
 
-          # 下面两条 arm64 的常驻任务保持关闭，arm64 的正式产物由
-          # build-linux-publish 负责，开着会重复构建一遍。
-          # runner 与 Python 版本都已经改成 arm64 那套，要手动跑直接开 enable。
           - name: OlivOS-Linux64-ARM64-cpy-3-11-release
-            enable: false
+            enable: true
             runs-on: ubuntu-24.04-arm
             python-version: '3.11'
             arch: arm64
@@ -358,7 +341,7 @@ jobs:
             debug: false
 
           - name: OlivOS-Linux64-ARM64-cpy-3-11-nuitka
-            enable: false
+            enable: true
             runs-on: ubuntu-24.04-arm
             python-version: '3.11'
             arch: arm64
@@ -378,7 +361,6 @@ jobs:
       debug: ${{ matrix.debug }}
 
   build-macos-publish:
-    needs: all-test-success
     uses: ./.github/workflows/build-task-macos.yml
     strategy:
       fail-fast: false 
@@ -418,14 +400,13 @@ jobs:
       release-platform: ${{ matrix.release-platform }}
 
   build-macos:
-    needs: all-test-success
     uses: ./.github/workflows/build-task-macos.yml
     strategy:
       fail-fast: false 
       matrix:
         include:
           - name: OlivOS-MacOS64-cpy-3-11-0-release
-            enable: false
+            enable: true
             runs-on: macos-26-intel
             python-version: '3.11.0'
             arch: amd64
@@ -435,7 +416,7 @@ jobs:
             debug: false
 
           - name: OlivOS-MacOS-arm64-cpy-3-11-0-release
-            enable: false
+            enable: true
             runs-on: macos-latest
             python-version: '3.11.0'
             arch: arm64
@@ -445,7 +426,7 @@ jobs:
             debug: false
 
           - name: OlivOS-MacOS64-cpy-3-11-0-nuitka
-            enable: false
+            enable: true
             runs-on: macos-26-intel
             python-version: '3.11.0'
             arch: amd64
@@ -455,7 +436,7 @@ jobs:
             debug: false
 
           - name: OlivOS-MacOS64-cpy-3-11-0-pack
-            enable: false
+            enable: true
             runs-on: macos-26-intel
             python-version: '3.11.0'
             arch: amd64
@@ -465,7 +446,7 @@ jobs:
             debug: false
 
           - name: OlivOS-MacOS-arm64-cpy-3-11-0-pack
-            enable: false
+            enable: true
             runs-on: macos-latest
             python-version: '3.11.0'
             arch: arm64
@@ -499,23 +480,6 @@ jobs:
           label: lint
           needs-json: ${{ toJSON(needs) }}
 
-  all-test-success:
-    name: all-test-success
-    # 测试门控只汇总测试阶段；测试被跳过时视为失败，避免上游门控失败后误判通过。
-    needs:
-      - test
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/verify-needs
-        with:
-          label: test
-          allow-skipped: 'false'
-          needs-json: ${{ toJSON(needs) }}
-
   all-build-success:
     name: all-build-success
     needs:
@@ -535,8 +499,6 @@ jobs:
         with:
           label: build
           allow-skipped: 'false'
-          # build-macos 当前没有启用的非发布矩阵任务，空矩阵会以 skipped 结案。
-          allow-skipped-jobs: 'build-macos'
           needs-json: ${{ toJSON(needs) }}
 
   all-publish-build-success:
@@ -556,148 +518,3 @@ jobs:
           label: publish build
           allow-skipped: 'false'
           needs-json: ${{ toJSON(needs) }}
-
-  all-ci-success:
-    name: all-ci-success
-    # 总门控汇总三个阶段门控；阶段顺序由实际 job 依赖保证。
-    needs:
-      - all-lint-success
-      - all-test-success
-      - all-build-success
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/verify-needs
-        with:
-          needs-json: ${{ toJSON(needs) }}
-
-  release-draft:
-    runs-on: ubuntu-latest
-    # 发布草稿只等待发布构建门控；构建被跳过时门控失败，避免误发草稿。
-    if: github.ref_type == 'tag'
-    needs:
-      - all-publish-build-success
-    permissions:
-      contents: write
-    steps:
-      - name: Download Windows Artifact
-        uses: actions/download-artifact@v7
-        with:
-          name: OlivOS-Win
-          path: OlivOS-Win/
-
-      - name: Download Windows arm64 Artifact
-        uses: actions/download-artifact@v7
-        with:
-          name: OlivOS-Win-arm64
-          path: OlivOS-Win-arm64/
-
-      - name: Download Windows CLI Artifact
-        uses: actions/download-artifact@v7
-        with:
-          name: OlivOS-Win-CLI
-          path: OlivOS-Win-CLI/
-
-      - name: Download Windows arm64 CLI Artifact
-        uses: actions/download-artifact@v7
-        with:
-          name: OlivOS-Win-CLI-arm64
-          path: OlivOS-Win-CLI-arm64/
-      
-      - name: Download Linux Artifact
-        uses: actions/download-artifact@v7
-        with:
-          name: OlivOS-Linux
-          path: OlivOS-Linux/
-      
-      - name: Download Linux arm64 Artifact
-        uses: actions/download-artifact@v7
-        with:
-          name: OlivOS-Linux-arm64
-          path: OlivOS-Linux-arm64/
-
-      - name: Download macOS Artifact
-        uses: actions/download-artifact@v7
-        with:
-          name: OlivOS-MacOS
-          path: OlivOS-MacOS/
-
-      - name: Download macOS arm64 Artifact
-        uses: actions/download-artifact@v7
-        with:
-          name: OlivOS-MacOS-arm64
-          path: OlivOS-MacOS-arm64/
-      
-      - name: Packing Release
-        run: |
-          # 只通过环境变量引用 tag，避免标签名被 shell 当作源码解析。
-          cd ./OlivOS-Win
-          zip -r ../OlivOS-Win.zip ./
-          cd ../
-          cp ./OlivOS-Win.zip "./OlivOS-Win-${GITHUB_REF_NAME}.zip"
-
-          cd ./OlivOS-Win-arm64
-          zip -r ../OlivOS-Win-arm64.zip ./
-          cd ../
-          cp ./OlivOS-Win-arm64.zip "./OlivOS-Win-arm64-${GITHUB_REF_NAME}.zip"
-
-          cd ./OlivOS-Win-CLI
-          zip -r ../OlivOS-Win-CLI.zip ./
-          cd ../
-          cp ./OlivOS-Win-CLI.zip "./OlivOS-Win-CLI-${GITHUB_REF_NAME}.zip"
-
-          cd ./OlivOS-Win-CLI-arm64
-          zip -r ../OlivOS-Win-CLI-arm64.zip ./
-          cd ../
-          cp ./OlivOS-Win-CLI-arm64.zip "./OlivOS-Win-CLI-arm64-${GITHUB_REF_NAME}.zip"
-          
-          cd ./OlivOS-Linux
-          zip -r ../OlivOS-Linux.zip ./
-          cd ../
-          cp ./OlivOS-Linux.zip "./OlivOS-Linux-${GITHUB_REF_NAME}.zip"
-          
-          cd ./OlivOS-Linux-arm64
-          zip -r ../OlivOS-Linux-arm64.zip ./
-          cd ../
-          cp ./OlivOS-Linux-arm64.zip "./OlivOS-Linux-arm64-${GITHUB_REF_NAME}.zip"
-
-          cd ./OlivOS-MacOS
-          zip -r ../OlivOS-MacOS.zip ./
-          cd ../
-          cp ./OlivOS-MacOS.zip "./OlivOS-MacOS-${GITHUB_REF_NAME}.zip"
-
-          cd ./OlivOS-MacOS-arm64
-          zip -r ../OlivOS-MacOS-arm64.zip ./
-          cd ../
-          cp ./OlivOS-MacOS-arm64.zip "./OlivOS-MacOS-arm64-${GITHUB_REF_NAME}.zip"
-          
-          ls -R
-      
-      - name: Create Draft Release
-        uses: ncipollo/release-action@v1
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          tag: ${{ github.ref_name }}
-          draft: true
-          allowUpdates: true
-          removeArtifacts: true
-          artifacts: |
-            ./OlivOS-Win.zip
-            ./OlivOS-Win-${{ github.ref_name }}.zip
-            ./OlivOS-Win-arm64.zip
-            ./OlivOS-Win-arm64-${{ github.ref_name }}.zip
-            ./OlivOS-Win-CLI.zip
-            ./OlivOS-Win-CLI-${{ github.ref_name }}.zip
-            ./OlivOS-Win-CLI-arm64.zip
-            ./OlivOS-Win-CLI-arm64-${{ github.ref_name }}.zip
-            ./OlivOS-Linux.zip
-            ./OlivOS-Linux-${{ github.ref_name }}.zip
-            ./OlivOS-Linux-arm64.zip
-            ./OlivOS-Linux-arm64-${{ github.ref_name }}.zip
-            ./OlivOS-MacOS.zip
-            ./OlivOS-MacOS-${{ github.ref_name }}.zip
-            ./OlivOS-MacOS-arm64.zip
-            ./OlivOS-MacOS-arm64-${{ github.ref_name }}.zip
