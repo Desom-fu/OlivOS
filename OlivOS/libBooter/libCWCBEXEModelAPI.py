@@ -23,6 +23,7 @@ import traceback
 import platform
 
 import OlivOS
+from OlivOS.libBooter import safeProcessAPI
 
 modelName = 'libCWCBEXEModelAPI'
 
@@ -151,26 +152,24 @@ class server(OlivOS.API.Proc_templet):
                 # ).start()
                 cwcbInstallCommand()
                 tmp_env = dict(os.environ)
-                model_Proc = subprocess.Popen(
-                    '.\\install_cwcb.bat',
-                    cwd='.\\lib\\',
-                    shell=True,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    creationflags=subprocess.CREATE_NEW_CONSOLE,
-                    env=tmp_env
+                lib_dir = os.path.abspath('./lib')
+                work_dir = os.path.abspath('./conf/ComWeChatBotClient/' + self.Proc_data['bot_info_dict'].hash)
+                model_Proc = safeProcessAPI.safe_popen(
+                    ['cmd.exe', '/c', os.path.abspath('./lib/install_cwcb.bat')],
+                    cwd=lib_dir,
+                    env=tmp_env,
+                    owner=self,
+                    new_console=True,
+                    capture_output=True,
                 )
                 self.get_model_stdout(model_Proc)
-                model_Proc = subprocess.Popen(
-                    '..\\..\\..\\lib\\ComWeChat-Client.exe',
-                    cwd='.\\conf\\ComWeChatBotClient\\' + self.Proc_data['bot_info_dict'].hash,
-                    shell=True,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    creationflags=subprocess.CREATE_NEW_CONSOLE,
-                    env=tmp_env
+                model_Proc = safeProcessAPI.safe_popen(
+                    [os.path.abspath('./lib/ComWeChat-Client.exe')],
+                    cwd=work_dir,
+                    env=tmp_env,
+                    owner=self,
+                    new_console=True,
+                    capture_output=True,
                 )
                 self.Proc_data['model_Proc'] = model_Proc
                 threading.Thread(
@@ -186,14 +185,19 @@ class server(OlivOS.API.Proc_templet):
                                 prefix=modelName))
                 self.Proc_data['model_Proc'] = None
                 time.sleep(8)
+            else:
+                time.sleep(5)
 
     def on_terminate(self):
         self.flag_run = False
+        self.Proc_data['check_stdin'] = False
+        self.Proc_data['check_qrcode_flag'] = False
         if (
             'model_Proc' in self.Proc_data
             and self.Proc_data['model_Proc'] is not None
         ):
             OlivOS.bootAPI.killByPid(self.Proc_data['model_Proc'].pid)
+        safeProcessAPI.close_owner_job(self)
 
     def getBotIDStr(self):
         tmp_self_data = self.Proc_data['bot_info_dict'].platform['platform']
@@ -213,13 +217,18 @@ class server(OlivOS.API.Proc_templet):
                     rx_packet_data = self.Proc_info.rx_queue.get(block=False)
                 except Exception:
                     rx_packet_data = None
+                if rx_packet_data is None or not isinstance(getattr(rx_packet_data, 'key', None), dict):
+                    continue
                 if 'data' in rx_packet_data.key and 'action' in rx_packet_data.key['data']:
                     if 'input' == rx_packet_data.key['data']['action']:
                         if 'data' in rx_packet_data.key['data']:
                             input_raw = str(rx_packet_data.key['data']['data'])
                             input_data = ('%s\r\n' % input_raw).encode('utf-8')
-                            model_Proc.stdin.write(input_data)
-                            model_Proc.stdin.flush()
+                            try:
+                                model_Proc.stdin.write(input_data)
+                                model_Proc.stdin.flush()
+                            except OSError:
+                                break
                             log_data = ('%s' % input_raw)
                             self.send_log_event(log_data)
                             self.log(2, log_data, [
@@ -320,25 +329,17 @@ class server(OlivOS.API.Proc_templet):
 
 def cwcbInstallCommand():
     releaseDir('./lib')
-    res = r'''
-@echo off
-chcp 65001
->nul 2>&1 "%SYSTEMROOT%\system32\cacls.exe" "%SYSTEMROOT%\system32\config\system"
-if '%errorlevel%' NEQ '0' (
-goto UACPrompt
-) else ( goto gotAdmin )
-:UACPrompt
-echo Set UAC = CreateObject^("Shell.Application"^) > "%temp%\getadmin.vbs"
-echo UAC.ShellExecute "%~s0", "", "", "runas", 1 >> "%temp%\getadmin.vbs"
-"%temp%\getadmin.vbs"
-exit /B
-:gotAdmin
-if exist "%temp%\getadmin.vbs" ( del "%temp%\getadmin.vbs" )
-set path=%~dp0
-
+    res = r'''@echo off
+chcp 65001 >nul
+net session >nul 2>&1
+if %errorlevel% NEQ 0 (
+    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+    exit /B
+)
+pushd "%~dp0"
 CWeChatRobot.exe /regserver
 echo 安装com组件成功!
-pause
+popd
 '''
     with open('./lib/install_cwcb.bat', 'w+', encoding='utf-8') as tmp:
         tmp.write(res)

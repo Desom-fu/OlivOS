@@ -24,6 +24,7 @@ import hashlib
 import re
 
 import OlivOS
+from OlivOS.libBooter import safeProcessAPI
 
 modelName = 'libAstralQsignEXEModelAPI'
 
@@ -117,23 +118,33 @@ class server(OlivOS.API.Proc_templet):
             time.sleep(1)
             tmp_env = dict(os.environ)
             tmp_env['FORCE_TTY'] = ''
-            model_Proc = subprocess.Popen(
-                (
-                    f".\\uninstall.bat"
-                    f" \"localhost\" \"{self.server_data['port']}\""
-                    f" \"{getOTPPASSWORD()}\" \"{self.server_data['token']}\""
-                ),
-                cwd='.\\conf\\astral-qsign',
-                shell=True,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                creationflags=subprocess.CREATE_NEW_CONSOLE,
-                env=tmp_env
+            work_dir = os.path.abspath('./conf/astral-qsign')
+            port = safeProcessAPI.validate_port(self.server_data['port'])
+            token = safeProcessAPI.validate_cli_arg(
+                self.server_data.get('token', ''),
+                name='token',
+                allow_empty=True,
+                allow_shell_meta=False,
+            )
+            model_Proc = safeProcessAPI.safe_popen(
+                [
+                    'cmd.exe',
+                    '/c',
+                    os.path.abspath(os.path.join(work_dir, 'uninstall.bat')),
+                    'localhost',
+                    str(port),
+                    getOTPPASSWORD(),
+                    token,
+                ],
+                cwd=work_dir,
+                env=tmp_env,
+                owner=self,
+                new_console=True,
+                capture_output=True,
             )
             self.sendLog(
                 2, 'OlivOS libAstralQsignEXEModel server [{0}] is running',
-                [self.Proc_name, str(self.server_data['port'])]
+                [self.Proc_name, str(port)]
             )
             self.Proc_data['model_Proc'] = model_Proc
             self.setGoCqhttpModelEnableSendAll()
@@ -145,6 +156,15 @@ class server(OlivOS.API.Proc_templet):
             )
             self.Proc_data['model_Proc'] = None
             time.sleep(8)
+
+    def on_terminate(self):
+        self.flag_run = False
+        if (
+            'model_Proc' in self.Proc_data
+            and self.Proc_data['model_Proc'] is not None
+        ):
+            OlivOS.bootAPI.killByPid(self.Proc_data['model_Proc'].pid)
+        safeProcessAPI.close_owner_job(self)
 
     def get_model_stdout(self, model_Proc: subprocess.Popen):
         for line in iter(model_Proc.stdout.readline, b''):
@@ -160,6 +180,10 @@ class server(OlivOS.API.Proc_templet):
                                 prefix=modelName))
 
     def send_log_event(self, data):
+        bot_data = self.Proc_data.get('bot_info_dict')
+        bot_hash = getattr(bot_data, 'hash', None)
+        if bot_hash is None:
+            bot_hash = self.Proc_name
         self.sendControlEventSend('send', {
                 'target': {
                     'type': 'nativeWinUI'
@@ -167,7 +191,7 @@ class server(OlivOS.API.Proc_templet):
                 'data': {
                     'action': 'AstralQsign',
                     'event': 'log',
-                    'hash': self.Proc_data['bot_info_dict'].hash,
+                    'hash': bot_hash,
                     'data': data
                 }
             }
@@ -243,21 +267,8 @@ def releaseDir(dir_path):
 
 
 def support_gbk(zip_file: zipfile.ZipFile):
-    name_to_info = zip_file.NameToInfo
-    # copy map first
-    for name, info in name_to_info.copy().items():
-        try:
-            real_name = name.encode('cp437').decode('gbk')
-        except Exception:
-            real_name = name
-        if real_name != name:
-            info.filename = real_name
-            del name_to_info[name]
-            name_to_info[real_name] = info
-    return zip_file
+    return safeProcessAPI.support_gbk_once(zip_file)
 
 
 def unzip(zip_file_path, target_dir):
-    with support_gbk(zipfile.ZipFile(zip_file_path, 'r', zipfile.ZIP_DEFLATED)) as zip_file:
-        zip_file = support_gbk(zip_file)
-        zip_file.extractall(target_dir)
+    safeProcessAPI.safe_extract_zip(zip_file_path, target_dir, decode_gbk=True)

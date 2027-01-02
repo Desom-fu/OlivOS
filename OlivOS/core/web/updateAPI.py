@@ -518,6 +518,36 @@ def cancel_prepared_update():
     olivos_booter.cancel_update()
 
 
+def _resolve_resource_arch_entry(resource_versions):
+    if not isinstance(resource_versions, dict):
+        return None
+    machine = platform.machine().lower()
+    candidates = []
+    if machine in ('arm64', 'aarch64'):
+        candidates.extend(['arm64', 'aarch64', 'ARM64'])
+    arch_bits = platform.architecture()[0]
+    if arch_bits not in candidates:
+        candidates.append(arch_bits)
+    for key in candidates:
+        entry = resource_versions.get(key)
+        if isinstance(entry, dict):
+            return entry
+    return None
+
+
+def _is_allowed_resource_url(url: str) -> bool:
+    if not isinstance(url, str):
+        return False
+    parsed = urlsplit(url.strip())
+    scheme = (parsed.scheme or '').lower()
+    if scheme == 'https':
+        return bool(parsed.hostname)
+    if scheme == 'http':
+        host = (parsed.hostname or '').lower()
+        return host in ('127.0.0.1', 'localhost', '::1')
+    return False
+
+
 def checkResouceFile(
     logger_proc: diagnoseAPI.logger,
     resouce_name: str,
@@ -528,14 +558,13 @@ def checkResouceFile(
 ):
     logger = loggerGen(logger_proc)
     sleepTime = 2
-    architecture_num = platform.architecture()[0]
 
     logger(2, L10NAPI.t('will check {0} lib after {1}s ...', resouce_name, sleepTime, prefix=modelName))
     time.sleep(sleepTime)
 
     for i in range(1):
-        fMD5 = None
-        fMD5Update = None
+        fHash = None
+        fHashUpdate = None
         flagFORCESKIP = False
         flagAlreadyLatest = False
         fMD5 = checkFileMD5(filePath)
@@ -545,36 +574,51 @@ def checkResouceFile(
 
         if not flagFORCESKIP:
             apiJsonData = OlivOS.updateAPI.GETHttpJson2Dict(resouce_api)
-            fMD5UpdateTarget = None
+            fHashTarget = None
+            fHashAlgo = 'md5'
             fMD5UpdateUrl = None
             try:
-                fMD5UpdateTarget = apiJsonData['version'][resouce_name][architecture_num]['md5']
-                fMD5UpdateUrl = apiJsonData['version'][resouce_name][architecture_num]['path']
+                version_entry = _resolve_resource_arch_entry(apiJsonData['version'][resouce_name])
+                if version_entry is not None:
+                    fMD5UpdateUrl = version_entry.get('path')
+                    if version_entry.get('sha256'):
+                        fHashTarget = str(version_entry['sha256']).strip().lower()
+                        fHashAlgo = 'sha256'
+                        fHash = checkFileSHA256(filePath)
+                    elif version_entry.get('md5'):
+                        fHashTarget = str(version_entry['md5']).strip().lower()
+                        fHashAlgo = 'md5'
+                        fHash = fMD5.lower() if isinstance(fMD5, str) else None
             except Exception:
-                fMD5UpdateTarget = None
+                fHashTarget = None
             if (
                 apiJsonData is not None
-                and fMD5UpdateTarget is not None
+                and fHashTarget is not None
                 and fMD5UpdateUrl is not None
             ):
                 logger(2, L10NAPI.t(
                               'check {0} lib patch target md5: [{1}]',
                               resouce_name,
-                              str(fMD5UpdateTarget),
+                              str(fHashTarget),
                               prefix=modelName))
-                if fMD5UpdateTarget != fMD5:
+                if fHashTarget != fHash:
                     logger(2, L10NAPI.t('download new {0} lib ...', resouce_name, prefix=modelName))
                     if OlivOS.updateAPI.GETHttpFile(fMD5UpdateUrl, filePathUpdate):
                         logger(2, L10NAPI.t('download new {0} lib done', resouce_name, prefix=modelName))
-                        fMD5Update = checkFileMD5(filePathUpdate)
+                        if fHashAlgo == 'sha256':
+                            fHashUpdate = checkFileSHA256(filePathUpdate)
+                        else:
+                            raw_md5 = checkFileMD5(filePathUpdate)
+                            fHashUpdate = raw_md5.lower() if isinstance(raw_md5, str) else None
                         logger(2, L10NAPI.t(
                                       'check {0} lib patch [{1}] md5: [{2}]',
                                       resouce_name,
                                       filePathUpdate,
-                                      str(fMD5Update),
+                                      str(fHashUpdate),
                                       prefix=modelName))
                     else:
-                        fMD5Update = None
+                        fHashUpdate = None
+                        clearFile(filePathUpdate)
                         logger(
                             4, L10NAPI.t(
                                    'download new {0} lib FAILED! md5 check FAILED!',
@@ -587,15 +631,16 @@ def checkResouceFile(
                 logger(
                     4, L10NAPI.t('download {0} lib patch FAILED! try later please!', resouce_name, prefix=modelName)
                 )
-                fMD5Update = None
+                fHashUpdate = None
 
             if flagAlreadyLatest:
                 logger(2, L10NAPI.t('{0} lib already latest!', resouce_name, prefix=modelName))
-            elif fMD5UpdateTarget is not None and fMD5Update != fMD5UpdateTarget:
+            elif fHashTarget is not None and fHashUpdate != fHashTarget:
+                clearFile(filePathUpdate)
                 logger(
                     4, L10NAPI.t('download {0} lib patch FAILED! try later please!', resouce_name, prefix=modelName)
                 )
-            elif fMD5Update is not None and fMD5 != fMD5Update:
+            elif fHashUpdate is not None and fHash != fHashUpdate:
                 logger(
                     3, L10NAPI.t(
                            'update {0} lib patch [{1}] -> [{2}]',
@@ -604,8 +649,7 @@ def checkResouceFile(
                            filePath,
                            prefix=modelName)
                 )
-                shutil.copyfile(src=filePathUpdate, dst=filePath)
-                os.remove(filePathUpdate)
+                os.replace(filePathUpdate, filePath)
                 logger(2, L10NAPI.t('update {0} lib patch done!', resouce_name, prefix=modelName))
             else:
                 logger(2, L10NAPI.t('{0} lib already latest!', resouce_name, prefix=modelName))
@@ -614,12 +658,31 @@ def checkResouceFile(
         break
 
 
+def checkFileSHA256(filePath):
+    res = None
+    if os.path.exists(filePath):
+        digest = hashlib.sha256()
+        with open(filePath, 'rb') as fp:
+            while True:
+                chunk = fp.read(64 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        res = digest.hexdigest().lower()
+    return res
+
+
 def checkFileMD5(filePath):
     res = None
     if os.path.exists(filePath):
+        digest = hashlib.md5()
         with open(filePath, 'rb') as fp:
-            fObj = fp.read()
-            res = hashlib.md5(fObj).hexdigest()
+            while True:
+                chunk = fp.read(64 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        res = digest.hexdigest()
     return res
 
 
@@ -653,22 +716,29 @@ def GETHttpJson2Dict(url):
 def GETHttpFile(url, path):
     res = False
     send_url = url
+    if not _is_allowed_resource_url(send_url):
+        return False
     headers = {
         'User-Agent': OlivOS.infoAPI.OlivOS_Header_UA
     }
+    part_path = f'{os.fspath(path)}.part'
     try:
         msg_res = req.request(
             "GET", send_url, headers=headers, proxies=OlivOS.webTool.get_system_proxy(),
             timeout=OlivOS.webTool.OlivOS_http_timeout_transfer
         )
-        releaseToDirForFile(path)
-        with open(path, 'wb+') as tmp:
+        if msg_res.status_code != 200:
+            return False
+        final_url = getattr(msg_res, 'url', None)
+        if isinstance(final_url, str) and final_url and not _is_allowed_resource_url(final_url):
+            return False
+        releaseToDirForFile(os.fspath(path))
+        with open(part_path, 'wb') as tmp:
             tmp.write(msg_res.content)
-        if msg_res.status_code in [200, 300]:
-            res = True
-        else:
-            res = False
+        os.replace(part_path, path)
+        res = True
     except Exception:
+        clearFile(part_path)
         res = False
     return res
 
@@ -706,14 +776,11 @@ def releaseToDir(dir_path):
 
 
 def releaseToDirForFile(dir_path):
-    tmp_path_list = dir_path.rstrip('/').split('/')
-    if len(tmp_path_list) > 0:
-        tmp_path_list = tmp_path_list[:-1]
-    for tmp_path_list_index in range(len(tmp_path_list)):
-        if tmp_path_list[tmp_path_list_index] != '':
-            releaseDir('/'.join(tmp_path_list[:tmp_path_list_index + 1]))
+    parent = os.path.dirname(os.fspath(dir_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
 
 
 def unZipFile(src, dst):
-    with zipfile.ZipFile(src, 'r', zipfile.ZIP_DEFLATED) as z:
-        z.extractall(dst)
+    from OlivOS.libBooter import safeProcessAPI
+    safeProcessAPI.safe_extract_zip(src, dst)

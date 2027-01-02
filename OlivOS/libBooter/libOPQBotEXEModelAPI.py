@@ -25,6 +25,7 @@ import platform
 import shutil
 
 import OlivOS
+from OlivOS.libBooter import safeProcessAPI
 
 modelName = 'libOPQBotEXEModelAPI'
 
@@ -151,17 +152,27 @@ class server(OlivOS.API.Proc_templet):
                     daemon=self.deamon
                 ).start()
                 tmp_env = dict(os.environ)
-                model_Proc = subprocess.Popen(
-                    f'.\\OPQBot.exe'
-                    f' -port {self.Proc_data["bot_info_dict"].post_info.port}'
-                    f' -token {self.Proc_data["bot_info_dict"].post_info.access_token}',
-                    cwd='.\\conf\\OPQBot\\' + self.Proc_data['bot_info_dict'].hash,
-                    shell=True,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    creationflags=subprocess.CREATE_NEW_CONSOLE,
-                    env=tmp_env
+                work_dir = os.path.abspath('./conf/OPQBot/' + self.Proc_data['bot_info_dict'].hash)
+                port = safeProcessAPI.validate_port(self.Proc_data['bot_info_dict'].post_info.port)
+                token = safeProcessAPI.validate_cli_arg(
+                    self.Proc_data['bot_info_dict'].post_info.access_token,
+                    name='access_token',
+                    allow_empty=True,
+                    allow_shell_meta=True,
+                )
+                model_Proc = safeProcessAPI.safe_popen(
+                    [
+                        os.path.abspath(os.path.join(work_dir, 'OPQBot.exe')),
+                        '-port',
+                        str(port),
+                        '-token',
+                        token,
+                    ],
+                    cwd=work_dir,
+                    env=tmp_env,
+                    owner=self,
+                    new_console=True,
+                    capture_output=True,
                 )
                 self.Proc_data['model_Proc'] = model_Proc
                 threading.Thread(
@@ -190,25 +201,42 @@ class server(OlivOS.API.Proc_templet):
                                 self.Proc_name,
                                 prefix=modelName))
                 tmp_env = dict(os.environ)
-                subprocess.call(
-                    'start cmd /K "title OPQBot For OlivOS|.\\OPQBot.exe -port %s -token %s"' % (
-                        str(self.Proc_data['bot_info_dict'].post_info.port),
-                        str(self.Proc_data['bot_info_dict'].post_info.access_token)
-                    ),
-                    shell=True,
-                    cwd='.\\conf\\OPQBot\\' + self.Proc_data['bot_info_dict'].hash,
-                    env=tmp_env
+                work_dir = os.path.abspath('./conf/OPQBot/' + self.Proc_data['bot_info_dict'].hash)
+                port = safeProcessAPI.validate_port(self.Proc_data['bot_info_dict'].post_info.port)
+                token = safeProcessAPI.validate_cli_arg(
+                    self.Proc_data['bot_info_dict'].post_info.access_token,
+                    name='access_token',
+                    allow_empty=True,
+                    allow_shell_meta=True,
+                )
+                safeProcessAPI.safe_popen(
+                    [
+                        os.path.abspath(os.path.join(work_dir, 'OPQBot.exe')),
+                        '-port',
+                        str(port),
+                        '-token',
+                        token,
+                    ],
+                    cwd=work_dir,
+                    env=tmp_env,
+                    owner=self,
+                    new_console=True,
+                    capture_output=False,
                 )
                 self.flag_run = False
-                pass
+            else:
+                time.sleep(5)
 
     def on_terminate(self):
         self.flag_run = False
+        self.Proc_data['check_stdin'] = False
+        self.Proc_data['check_qrcode_flag'] = False
         if (
             'model_Proc' in self.Proc_data
             and self.Proc_data['model_Proc'] is not None
         ):
             OlivOS.bootAPI.killByPid(self.Proc_data['model_Proc'].pid)
+        safeProcessAPI.close_owner_job(self)
 
     def getBotIDStr(self):
         tmp_self_data = self.Proc_data['bot_info_dict'].platform['platform']
@@ -228,13 +256,18 @@ class server(OlivOS.API.Proc_templet):
                     rx_packet_data = self.Proc_info.rx_queue.get(block=False)
                 except Exception:
                     rx_packet_data = None
+                if rx_packet_data is None or not isinstance(getattr(rx_packet_data, 'key', None), dict):
+                    continue
                 if 'data' in rx_packet_data.key and 'action' in rx_packet_data.key['data']:
                     if 'input' == rx_packet_data.key['data']['action']:
                         if 'data' in rx_packet_data.key['data']:
                             input_raw = str(rx_packet_data.key['data']['data'])
                             input_data = ('%s\r\n' % input_raw).encode('utf-8')
-                            model_Proc.stdin.write(input_data)
-                            model_Proc.stdin.flush()
+                            try:
+                                model_Proc.stdin.write(input_data)
+                                model_Proc.stdin.flush()
+                            except OSError:
+                                break
                             log_data = ('%s' % input_raw)
                             self.send_log_event(log_data)
                             self.log(2, log_data, [

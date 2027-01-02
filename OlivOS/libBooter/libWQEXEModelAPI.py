@@ -23,6 +23,7 @@ import traceback
 import platform
 
 import OlivOS
+from OlivOS.libBooter import safeProcessAPI
 
 modelName = 'libWQEXEModelAPI'
 
@@ -153,15 +154,14 @@ class server(OlivOS.API.Proc_templet):
                     daemon=self.deamon
                 ).start()
                 tmp_env = dict(os.environ)
-                model_Proc = subprocess.Popen(
-                    '..\\..\\..\\lib\\walle-q.exe',
-                    cwd='.\\conf\\walleq\\' + self.Proc_data['bot_info_dict'].hash,
-                    shell=True,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    creationflags=subprocess.CREATE_NEW_CONSOLE,
-                    env=tmp_env
+                work_dir = os.path.abspath('./conf/walleq/' + self.Proc_data['bot_info_dict'].hash)
+                model_Proc = safeProcessAPI.safe_popen(
+                    [os.path.abspath('./lib/walle-q.exe')],
+                    cwd=work_dir,
+                    env=tmp_env,
+                    owner=self,
+                    new_console=True,
+                    capture_output=True,
                 )
                 self.Proc_data['model_Proc'] = model_Proc
                 threading.Thread(
@@ -185,21 +185,29 @@ class server(OlivOS.API.Proc_templet):
                                 self.Proc_name,
                                 prefix=modelName))
                 tmp_env = dict(os.environ)
-                subprocess.call(
-                    'start cmd /K "title WalleQ For OlivOS|..\\..\\..\\lib\\walle-q.exe"',
-                    shell=True,
-                    cwd='.\\conf\\walleq\\' + self.Proc_data['bot_info_dict'].hash,
-                    env=tmp_env
+                work_dir = os.path.abspath('./conf/walleq/' + self.Proc_data['bot_info_dict'].hash)
+                safeProcessAPI.safe_popen(
+                    [os.path.abspath('./lib/walle-q.exe')],
+                    cwd=work_dir,
+                    env=tmp_env,
+                    owner=self,
+                    new_console=True,
+                    capture_output=False,
                 )
                 self.flag_run = False
+            else:
+                time.sleep(5)
 
     def on_terminate(self):
         self.flag_run = False
+        self.Proc_data['check_stdin'] = False
+        self.Proc_data['check_qrcode_flag'] = False
         if (
             'model_Proc' in self.Proc_data
             and self.Proc_data['model_Proc'] is not None
         ):
             OlivOS.bootAPI.killByPid(self.Proc_data['model_Proc'].pid)
+        safeProcessAPI.close_owner_job(self)
 
     def getBotIDStr(self):
         tmp_self_data = self.Proc_data['bot_info_dict'].platform['platform']
@@ -219,13 +227,18 @@ class server(OlivOS.API.Proc_templet):
                     rx_packet_data = self.Proc_info.rx_queue.get(block=False)
                 except Exception:
                     rx_packet_data = None
+                if rx_packet_data is None or not isinstance(getattr(rx_packet_data, 'key', None), dict):
+                    continue
                 if 'data' in rx_packet_data.key and 'action' in rx_packet_data.key['data']:
                     if 'input' == rx_packet_data.key['data']['action']:
                         if 'data' in rx_packet_data.key['data']:
                             input_raw = str(rx_packet_data.key['data']['data'])
                             input_data = ('%s\r\n' % input_raw).encode('utf-8')
-                            model_Proc.stdin.write(input_data)
-                            model_Proc.stdin.flush()
+                            try:
+                                model_Proc.stdin.write(input_data)
+                                model_Proc.stdin.flush()
+                            except OSError:
+                                break
                             log_data = ('%s' % input_raw)
                             self.send_log_event(log_data)
                             self.log(2, log_data, [

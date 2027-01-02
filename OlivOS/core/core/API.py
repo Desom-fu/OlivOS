@@ -3961,29 +3961,39 @@ class StoppableThread(threading.Thread):
             except Exception:
                 traceback.print_exc()
         self._stop_event.set()
+        if self.is_alive() and self is not threading.current_thread():
+            try:
+                super(StoppableThread, self).join(timeout=0.5)
+            except Exception:
+                pass
         self.stop_thread()
 
     def stop(self):
         self.terminate()
 
-    def join(self):
-        pass
+    def join(self, timeout=None):
+        if self is threading.current_thread():
+            return
+        super(StoppableThread, self).join(timeout=timeout)
 
     def stopped(self):
         return self._stop_event.is_set()
 
     def _async_raise(self, tid, exctype):
         """raises the exception, performs cleanup if needed"""
-        tid = ctypes.c_long(tid)
+        tid = ctypes.c_ulong(tid)
         if not inspect.isclass(exctype):
             exctype = type(exctype)
-        res = ctypes.pythonapi.PyThreadState_SetAsyncExc(tid, ctypes.py_object(exctype))
+        set_async_exc = ctypes.pythonapi.PyThreadState_SetAsyncExc
+        set_async_exc.argtypes = [ctypes.c_ulong, ctypes.py_object]
+        set_async_exc.restype = ctypes.c_int
+        res = set_async_exc(tid, ctypes.py_object(exctype))
         if res == 0:
             raise ValueError(OlivOS.L10NAPI.t('invalid thread id'))
         elif res != 1:
             # """if it returns a number greater than one, you're in trouble,
             # and you should call it again with exc=NULL to revert the effect"""
-            ctypes.pythonapi.PyThreadState_SetAsyncExc(tid, None)
+            set_async_exc(tid, None)
             raise SystemError("PyThreadState_SetAsyncExc failed")
 
     def stop_thread(self):

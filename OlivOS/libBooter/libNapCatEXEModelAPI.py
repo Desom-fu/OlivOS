@@ -25,6 +25,7 @@ import platform
 import zipfile
 
 import OlivOS
+from OlivOS.libBooter import safeProcessAPI
 
 modelName = 'libNapCatEXEModelAPI'
 
@@ -248,15 +249,24 @@ class server(OlivOS.API.Proc_templet):
                         daemon=self.deamon
                     ).start()
                     tmp_env = dict(os.environ)
-                    model_Proc = subprocess.Popen(
-                        f".\\launcher-win10-user.bat {self.Proc_data['bot_info_dict'].id}",
-                        cwd=f".\\conf\\napcat\\{self.Proc_data['bot_info_dict'].hash}",
-                        shell=True,
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        creationflags=subprocess.CREATE_NEW_CONSOLE,
-                        env=tmp_env
+                    work_dir = os.path.abspath(f"./conf/napcat/{self.Proc_data['bot_info_dict'].hash}")
+                    bot_id = safeProcessAPI.validate_cli_arg(
+                        self.Proc_data['bot_info_dict'].id,
+                        name='bot_id',
+                        allow_shell_meta=False,
+                    )
+                    model_Proc = safeProcessAPI.safe_popen(
+                        [
+                            'cmd.exe',
+                            '/c',
+                            os.path.abspath(os.path.join(work_dir, 'launcher-win10-user.bat')),
+                            bot_id,
+                        ],
+                        cwd=work_dir,
+                        env=tmp_env,
+                        owner=self,
+                        new_console=True,
+                        capture_output=True,
                     )
                     self.Proc_data['model_Proc'] = model_Proc
                     threading.Thread(
@@ -276,11 +286,28 @@ class server(OlivOS.API.Proc_templet):
                     'napcat_show_new_9_9_12'
                 ]:
                     tmp_env = dict(os.environ)
-                    subprocess.call(
-                        f"start powershell .\\BootWay05.ps1 -q {self.Proc_data['bot_info_dict'].id}",
-                        shell=True,
-                        cwd='.\\conf\\napcat\\' + self.Proc_data['bot_info_dict'].hash,
-                        env=tmp_env
+                    work_dir = os.path.abspath('./conf/napcat/' + self.Proc_data['bot_info_dict'].hash)
+                    bot_id = safeProcessAPI.validate_cli_arg(
+                        self.Proc_data['bot_info_dict'].id,
+                        name='bot_id',
+                        allow_shell_meta=False,
+                    )
+                    safeProcessAPI.safe_popen(
+                        [
+                            'powershell.exe',
+                            '-NoProfile',
+                            '-ExecutionPolicy',
+                            'Bypass',
+                            '-File',
+                            os.path.abspath(os.path.join(work_dir, 'BootWay05.ps1')),
+                            '-q',
+                            bot_id,
+                        ],
+                        cwd=work_dir,
+                        env=tmp_env,
+                        owner=self,
+                        new_console=True,
+                        capture_output=False,
                     )
                     self.flag_run = False
                 else:
@@ -290,15 +317,25 @@ class server(OlivOS.API.Proc_templet):
                         daemon=self.deamon
                     ).start()
                     tmp_env = dict(os.environ)
-                    model_Proc = subprocess.Popen(
-                        f".\\napcat-utf8.bat -q {self.Proc_data['bot_info_dict'].id}",
-                        cwd=f".\\conf\\napcat\\{self.Proc_data['bot_info_dict'].hash}",
-                        shell=True,
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        creationflags=subprocess.CREATE_NEW_CONSOLE,
-                        env=tmp_env
+                    work_dir = os.path.abspath(f"./conf/napcat/{self.Proc_data['bot_info_dict'].hash}")
+                    bot_id = safeProcessAPI.validate_cli_arg(
+                        self.Proc_data['bot_info_dict'].id,
+                        name='bot_id',
+                        allow_shell_meta=False,
+                    )
+                    model_Proc = safeProcessAPI.safe_popen(
+                        [
+                            'cmd.exe',
+                            '/c',
+                            os.path.abspath(os.path.join(work_dir, 'napcat-utf8.bat')),
+                            '-q',
+                            bot_id,
+                        ],
+                        cwd=work_dir,
+                        env=tmp_env,
+                        owner=self,
+                        new_console=True,
+                        capture_output=True,
                     )
                     self.Proc_data['model_Proc'] = model_Proc
                     threading.Thread(
@@ -322,25 +359,40 @@ class server(OlivOS.API.Proc_templet):
                                 self.Proc_name,
                                 prefix=modelName))
                 tmp_env = dict(os.environ)
-                subprocess.call(
-                    (
-                        'start cmd /K "title NapCat For OlivOS| .\\napcat-utf8.bat -q '
-                        + str(self.Proc_data['bot_info_dict'].id)
-                        + '"'
-                    ),
-                    shell=True,
-                    cwd='.\\conf\\napcat\\' + self.Proc_data['bot_info_dict'].hash,
-                    env=tmp_env
+                work_dir = os.path.abspath('./conf/napcat/' + self.Proc_data['bot_info_dict'].hash)
+                bot_id = safeProcessAPI.validate_cli_arg(
+                    self.Proc_data['bot_info_dict'].id,
+                    name='bot_id',
+                    allow_shell_meta=False,
+                )
+                safeProcessAPI.safe_popen(
+                    [
+                        'cmd.exe',
+                        '/k',
+                        os.path.abspath(os.path.join(work_dir, 'napcat-utf8.bat')),
+                        '-q',
+                        bot_id,
+                    ],
+                    cwd=work_dir,
+                    env=tmp_env,
+                    owner=self,
+                    new_console=True,
+                    capture_output=False,
                 )
                 self.flag_run = False
+            else:
+                time.sleep(5)
 
     def on_terminate(self):
         self.flag_run = False
+        self.Proc_data['check_stdin'] = False
+        self.Proc_data['check_qrcode_flag'] = False
         if (
             'model_Proc' in self.Proc_data
             and self.Proc_data['model_Proc'] is not None
         ):
             OlivOS.bootAPI.killByPid(self.Proc_data['model_Proc'].pid)
+        safeProcessAPI.close_owner_job(self)
 
     def getBotIDStr(self):
         tmp_self_data = self.Proc_data['bot_info_dict'].platform['platform']
@@ -360,13 +412,18 @@ class server(OlivOS.API.Proc_templet):
                     rx_packet_data = self.Proc_info.rx_queue.get(block=False)
                 except Exception:
                     rx_packet_data = None
+                if rx_packet_data is None or not isinstance(getattr(rx_packet_data, 'key', None), dict):
+                    continue
                 if 'data' in rx_packet_data.key and 'action' in rx_packet_data.key['data']:
                     if 'input' == rx_packet_data.key['data']['action']:
                         if 'data' in rx_packet_data.key['data']:
                             input_raw = str(rx_packet_data.key['data']['data'])
                             input_data = ('%s\r\n' % input_raw).encode('utf-8')
-                            model_Proc.stdin.write(input_data)
-                            model_Proc.stdin.flush()
+                            try:
+                                model_Proc.stdin.write(input_data)
+                                model_Proc.stdin.flush()
+                            except OSError:
+                                break
                             log_data = ('%s' % input_raw)
                             self.send_log_event(log_data)
                             self.log(2, log_data, [
@@ -586,21 +643,8 @@ def releaseDir(dir_path):
 
 
 def support_gbk(zip_file: zipfile.ZipFile):
-    name_to_info = zip_file.NameToInfo
-    # copy map first
-    for name, info in name_to_info.copy().items():
-        try:
-            real_name = name.encode('cp437').decode('gbk')
-        except Exception:
-            real_name = name
-        if real_name != name:
-            info.filename = real_name
-            del name_to_info[name]
-            name_to_info[real_name] = info
-    return zip_file
+    return safeProcessAPI.support_gbk_once(zip_file)
 
 
 def unzip(zip_file_path, target_dir):
-    with support_gbk(zipfile.ZipFile(zip_file_path, 'r', zipfile.ZIP_DEFLATED)) as zip_file:
-        zip_file = support_gbk(zip_file)
-        zip_file.extractall(target_dir)
+    safeProcessAPI.safe_extract_zip(zip_file_path, target_dir, decode_gbk=True)

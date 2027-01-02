@@ -18,6 +18,7 @@ import OlivOS
 from OlivOS.core.L10N import L10NAPI
 
 import base64
+import io
 import os
 import json
 import pystray
@@ -160,15 +161,58 @@ class dock(OlivOS.API.Proc_templet):
         self.UIData['shallow_account_list'] = []
         self.UIData['shallow_account_list_new'] = []
         self.UIData['shallow_account_list_initialized'] = False
+        self._stopping = False
+        self._tk_thread_id = None
+        self._process_after_id = None
+        self._account_refresh_inflight = False
         self.updateShallowMenuList()
 
+    def _stop_tray_icon(self):
+        tray = self.UIObject.get('root_shallow')
+        if tray is not None:
+            icon = tray.UIObject.get('shallow_root')
+            if icon is not None:
+                try:
+                    icon.stop()
+                except Exception:
+                    pass
+
+    def on_terminate(self):
+        self._stopping = True
+        self._stop_tray_icon()
+        main_tk = self.UIObject.get('main_tk')
+        if main_tk is not None:
+            def _shutdown_tk():
+                after_id = self._process_after_id
+                self._process_after_id = None
+                if after_id is not None:
+                    try:
+                        main_tk.after_cancel(after_id)
+                    except Exception:
+                        pass
+                try:
+                    main_tk.quit()
+                except Exception:
+                    pass
+            try:
+                main_tk.after(0, _shutdown_tk)
+            except Exception:
+                pass
+
     def run(self):
+        self._stopping = False
+        self._tk_thread_id = threading.get_ident()
+        _ensure_favoricon()
         self.UIObject['main_tk'] = tkinter.Tk()
         self.UIObject['main_tk'].withdraw()
-        self.UIObject['main_tk'].iconbitmap('./resource/tmp_favoricon.ico')
+        _safe_iconbitmap(self.UIObject['main_tk'])
         self.startShallowSend()
         self.process_msg()
-        self.UIObject['main_tk'].mainloop()
+        try:
+            self.UIObject['main_tk'].mainloop()
+        finally:
+            self._stopping = True
+            self._stop_tray_icon()
 
     def on_control_rx(self, packet):
         if type(packet) is OlivOS.API.Control.packet:
@@ -204,19 +248,37 @@ class dock(OlivOS.API.Proc_templet):
         return True
 
     def process_msg(self):
-        delay = 1 if self.busy else 20
-        self.UIObject['main_tk'].after(delay, self.process_msg)
-        self.mainrun()
+        self._process_after_id = None
+        if self._stopping:
+            return
+        dirty_terminals = {}
+        batch_limit = 64
+        processed = 0
+        while processed < batch_limit and not self._stopping:
+            self.mainrun(defer_scroll=True, _dirty_terminals=dirty_terminals)
+            processed += 1
+            if not self.busy:
+                break
+        for terminal in dirty_terminals.values():
+            try:
+                terminal.flush_tree_view()
+            except Exception:
+                pass
+        if not self._stopping and self.UIObject.get('main_tk') is not None:
+            delay = 16 if self.busy else 40
+            self._process_after_id = self.UIObject['main_tk'].after(delay, self.process_msg)
 
     def update_account_msg(self):
+        if self._stopping or self.UIObject.get('main_tk') is None:
+            return
         if self.UIObject['flag_first_account_list_update']:
             self.UIObject['main_tk'].after(60000, self.update_account_msg)
             self.UIObject['flag_first_account_list_update'] = False
         else:
             self.UIObject['main_tk'].after(300000, self.update_account_msg)
-            self.updateShallowMenuAccountList()
+            self.updateAccountListAsync()
 
-    def mainrun(self):
+    def mainrun(self, defer_scroll=False, _dirty_terminals=None):
         if True:
             if self.Proc_info.rx_queue.empty() or self.Proc_config['ready_for_restart']:
                 self.busy = False
@@ -262,6 +324,21 @@ class dock(OlivOS.API.Proc_templet):
                         self.updateAccountList(flagInit=True)
                         self.mergeAccountList()
                         self.updateShallowMenuList()
+                    elif 'ui_error' == rx_packet_data.key['data']['action']:
+                        err_data = rx_packet_data.key['data']
+                        tkinter.messagebox.showerror(
+                            err_data.get('title', 'Error'),
+                            err_data.get('message', ''),
+                            parent=self.UIObject.get('main_tk'),
+                        )
+                    elif 'account_list_ready' == rx_packet_data.key['data']['action']:
+                        account_list = rx_packet_data.key['data'].get('account_list')
+                        if isinstance(account_list, list):
+                            self.UIData['shallow_account_list_new'] = account_list
+                            if self.mergeAccountList():
+                                self.updateShallowMenuList()
+                            if self.UIObject['root_shallow'] is not None:
+                                self.updateShallow()
                     elif 'webui_password' == rx_packet_data.key['data']['action']:
                         password_data = rx_packet_data.key['data']
                         try:
@@ -315,9 +392,12 @@ class dock(OlivOS.API.Proc_templet):
                         self.UIData.update(rx_packet_data.key['data']['data'])
                         self.updateShallowMenuList()
                     elif 'update_account_list' == rx_packet_data.key['data']['action']:
-                        self.updateShallowMenuAccountList()
-                        if self.UIObject['root_shallow'] is not None:
-                            self.updateShallow()
+                        if self.UIObject.get('main_tk') is not None and self.Proc_info.rx_queue is not None:
+                            self.updateAccountListAsync()
+                        else:
+                            self.updateShallowMenuAccountList()
+                            if self.UIObject['root_shallow'] is not None:
+                                self.updateShallow()
                     elif 'start_shallow' == rx_packet_data.key['data']['action']:
                         if self.UIObject['root_shallow'] is None:
                             self.startShallow()
@@ -365,9 +445,13 @@ class dock(OlivOS.API.Proc_templet):
                         ) > self.UIObject['root_OlivOS_terminal_data_max']:
                             self.UIObject['root_OlivOS_terminal_data'].pop(0)
                         if self.UIObject['root_OlivOS_terminal'] is not None:
-                            self.UIObject['root_OlivOS_terminal'].tree_add_line(
-                                rx_packet_data.key['data']['data']
+                            term = self.UIObject['root_OlivOS_terminal']
+                            term.tree_add_line(
+                                rx_packet_data.key['data']['data'],
+                                defer_scroll=defer_scroll,
                             )
+                            if defer_scroll and _dirty_terminals is not None:
+                                _dirty_terminals[id(term)] = term
                     elif 'napcat' == rx_packet_data.key['data']['action']:
                         if 'event' in rx_packet_data.key['data']:
                             if 'init' == rx_packet_data.key['data']['event']:
@@ -408,9 +492,13 @@ class dock(OlivOS.API.Proc_templet):
                                     ) > self.UIObject['root_napcat_terminal_data_max']:
                                         self.UIObject['root_napcat_terminal_data'][hash].pop(0)
                                     if hash in self.UIObject['root_napcat_terminal']:
-                                        self.UIObject['root_napcat_terminal'][hash].tree_add_line(
-                                            rx_packet_data.key['data']['data']
+                                        term = self.UIObject['root_napcat_terminal'][hash]
+                                        term.tree_add_line(
+                                            rx_packet_data.key['data']['data'],
+                                            defer_scroll=defer_scroll,
                                         )
+                                        if defer_scroll and _dirty_terminals is not None:
+                                            _dirty_terminals[id(term)] = term
                             elif 'qrcode' == rx_packet_data.key['data']['event']:
                                 if (
                                     'hash' in rx_packet_data.key['data']
@@ -475,9 +563,13 @@ class dock(OlivOS.API.Proc_templet):
                                     ) > self.UIObject['root_gocqhttp_terminal_data_max']:
                                         self.UIObject['root_gocqhttp_terminal_data'][hash].pop(0)
                                     if hash in self.UIObject['root_gocqhttp_terminal']:
-                                        self.UIObject['root_gocqhttp_terminal'][hash].tree_add_line(
-                                            rx_packet_data.key['data']['data']
+                                        term = self.UIObject['root_gocqhttp_terminal'][hash]
+                                        term.tree_add_line(
+                                            rx_packet_data.key['data']['data'],
+                                            defer_scroll=defer_scroll,
                                         )
+                                        if defer_scroll and _dirty_terminals is not None:
+                                            _dirty_terminals[id(term)] = term
                             elif 'qrcode' == rx_packet_data.key['data']['event']:
                                 if (
                                     'hash' in rx_packet_data.key['data']
@@ -552,9 +644,13 @@ class dock(OlivOS.API.Proc_templet):
                                     ) > self.UIObject['root_walleq_terminal_data_max']:
                                         self.UIObject['root_walleq_terminal_data'][hash].pop(0)
                                     if hash in self.UIObject['root_walleq_terminal']:
-                                        self.UIObject['root_walleq_terminal'][hash].tree_add_line(
-                                            rx_packet_data.key['data']['data']
+                                        term = self.UIObject['root_walleq_terminal'][hash]
+                                        term.tree_add_line(
+                                            rx_packet_data.key['data']['data'],
+                                            defer_scroll=defer_scroll,
                                         )
+                                        if defer_scroll and _dirty_terminals is not None:
+                                            _dirty_terminals[id(term)] = term
                             elif 'qrcode' == rx_packet_data.key['data']['event']:
                                 if (
                                     'hash' in rx_packet_data.key['data']
@@ -619,9 +715,13 @@ class dock(OlivOS.API.Proc_templet):
                                     ) > self.UIObject['root_cwcb_terminal_data_max']:
                                         self.UIObject['root_cwcb_terminal_data'][hash].pop(0)
                                     if hash in self.UIObject['root_cwcb_terminal']:
-                                        self.UIObject['root_cwcb_terminal'][hash].tree_add_line(
-                                            rx_packet_data.key['data']['data']
+                                        term = self.UIObject['root_cwcb_terminal'][hash]
+                                        term.tree_add_line(
+                                            rx_packet_data.key['data']['data'],
+                                            defer_scroll=defer_scroll,
                                         )
+                                        if defer_scroll and _dirty_terminals is not None:
+                                            _dirty_terminals[id(term)] = term
                             elif 'cwcb_terminal_on' == rx_packet_data.key['data']['event']:
                                 if 'hash' in rx_packet_data.key['data']:
                                     self.startCWCBTerminalUI(rx_packet_data.key['data']['hash'])
@@ -665,9 +765,13 @@ class dock(OlivOS.API.Proc_templet):
                                     ) > self.UIObject['root_opqbot_terminal_data_max']:
                                         self.UIObject['root_opqbot_terminal_data'][hash].pop(0)
                                     if hash in self.UIObject['root_opqbot_terminal']:
-                                        self.UIObject['root_opqbot_terminal'][hash].tree_add_line(
-                                            rx_packet_data.key['data']['data']
+                                        term = self.UIObject['root_opqbot_terminal'][hash]
+                                        term.tree_add_line(
+                                            rx_packet_data.key['data']['data'],
+                                            defer_scroll=defer_scroll,
                                         )
+                                        if defer_scroll and _dirty_terminals is not None:
+                                            _dirty_terminals[id(term)] = term
                             elif 'qrcode' == rx_packet_data.key['data']['event']:
                                 if (
                                     'hash' in rx_packet_data.key['data']
@@ -747,10 +851,14 @@ class dock(OlivOS.API.Proc_templet):
                                             .pop(0)
                                         )
                                     if hash in self.UIObject['root_virtual_terminal_terminal']:
-                                        (
-                                            self.UIObject['root_virtual_terminal_terminal'][hash]
-                                            .tree_add_line(rx_packet_data.key['data'], user_conf)
+                                        term = self.UIObject['root_virtual_terminal_terminal'][hash]
+                                        term.tree_add_line(
+                                            rx_packet_data.key['data'],
+                                            user_conf,
+                                            defer_scroll=defer_scroll,
                                         )
+                                        if defer_scroll and _dirty_terminals is not None:
+                                            _dirty_terminals[id(term)] = term
                     elif 'OlivOS_terminal_on' == rx_packet_data.key['data']['action']:
                         self.startOlivOSTerminalUI()
 
@@ -854,14 +962,41 @@ class dock(OlivOS.API.Proc_templet):
         )
 
     def updateAccountList(self, flagInit=False):
-        self.UIData['shallow_account_list_new'] = []
+        self.UIData['shallow_account_list_new'] = self._collectAccountList(flagInit=flagInit)
+
+    def _collectAccountList(self, flagInit=False):
+        result = []
         if self.bot_info and type(self.bot_info) is dict:
-            for botHash, bot_info in self.bot_info.items():
+            for botHash, bot_info in list(self.bot_info.items()):
                 if getattr(bot_info, 'enable', True) is not True:
                     continue
                 account_name, platform_name = self.getAccountDisplayInfo(botHash, bot_info, flagInit=flagInit)
-                self.UIData['shallow_account_list_new'].append((botHash, account_name, platform_name))
-            self.UIData['shallow_account_list_new'].sort(key=lambda x: x[1])
+                result.append((botHash, account_name, platform_name))
+            result.sort(key=lambda x: x[1])
+        return result
+
+    def updateAccountListAsync(self):
+        """在后台线程拉取账号昵称，避免阻塞 Tk 主线程。"""
+        if self._account_refresh_inflight:
+            return
+        self._account_refresh_inflight = True
+
+        def _worker():
+            try:
+                account_list = self._collectAccountList(flagInit=False)
+                self.sendRxEvent('send', {
+                    'target': {'type': 'nativeWinUI'},
+                    'data': {
+                        'action': 'account_list_ready',
+                        'account_list': account_list,
+                    },
+                })
+            except Exception:
+                pass
+            finally:
+                self._account_refresh_inflight = False
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def mergeAccountList(self):
         self.UIData['shallow_account_list'] = self.UIData['shallow_account_list_new']
@@ -1757,7 +1892,22 @@ class dock(OlivOS.API.Proc_templet):
                 if not webbrowser.open(forum_url):
                     raise webbrowser.Error(forum_url)
             except webbrowser.Error as error_info:
-                tkinter.messagebox.showerror("webbrowser.Error", error_info)
+                if (
+                    self.UIObject.get('main_tk') is not None
+                    and self._tk_thread_id is not None
+                    and threading.get_ident() != self._tk_thread_id
+                    and self.Proc_info.rx_queue is not None
+                ):
+                    self.sendRxEvent('send', {
+                        'target': {'type': 'nativeWinUI'},
+                        'data': {
+                            'action': 'ui_error',
+                            'title': 'webbrowser.Error',
+                            'message': str(error_info),
+                        },
+                    })
+                else:
+                    tkinter.messagebox.showerror("webbrowser.Error", error_info)
 
     def sendOpenQRcodeUrl(self, hash, url):
         if (
@@ -1804,7 +1954,7 @@ class dock(OlivOS.API.Proc_templet):
         })
 
     def startShallow(self):
-        releaseBase64Data('./resource', 'tmp_favoricon.ico', OlivOS.data.favoricon)
+        _ensure_favoricon()
         if self.UIObject['root_shallow'] is None:
             self.UIObject['root_shallow'] = shallow(
                 name='OlivOS',
@@ -1862,22 +2012,30 @@ class QRcodeUI(object):
         self.UIObject['root_qrcode_label'].image = self.UIObject['root_qrcode_img']
         self.UIObject['root_qrcode_label'].pack()
 
-        self.UIObject['root'].iconbitmap('./resource/tmp_favoricon.ico')
-
+        _safe_iconbitmap(self.UIObject['root'])
+        self.UIObject['root'].protocol("WM_DELETE_WINDOW", self.stop)
+        self.UIObject['root'].bind(
+            '<Destroy>',
+            lambda event: self.exit() if event.widget is self.UIObject.get('root') else None,
+        )
         self.UIObject['root'].after(180 * 1000, self.sleepExit)
-        self.UIObject['root'].mainloop()
-
-        self.exit()
 
     def exit(self):
-        pass
+        if self.root is not None and self.bot is not None:
+            self.root.UIObject.get('root_qrcode_window', {}).pop(self.bot.hash, None)
 
     def sleepExit(self):
         self.stop()
 
     def stop(self):
-        self.UIObject['root'].quit()
-        self.UIObject['root'].destroy()
+        self.exit()
+        root_win = self.UIObject.get('root')
+        if root_win is not None:
+            try:
+                if root_win.winfo_exists():
+                    root_win.destroy()
+            except Exception:
+                pass
 
 
 # ---------------------------- 基类 ----------------------------
@@ -1918,8 +2076,6 @@ class BaseTerminalUI:
             self._build_send_button()
         self._build_extra_controls()   # 子类可添加额外控件
         self._post_build()             # 收尾工作（图标、协议、历史日志等）
-        self.UIObject['root'].mainloop()
-        self.exit()
 
     def _build_main_window(self):
         """创建主窗口，配置几何和网格权重"""
@@ -2005,11 +2161,13 @@ class BaseTerminalUI:
 
     def _post_build(self):
         """收尾工作：图标、关闭协议、加载历史日志"""
-        try:
-            self.UIObject['root'].iconbitmap('./resource/tmp_favoricon.ico')
-        except Exception:
-            pass
+        _safe_iconbitmap(self.UIObject['root'])
         self.UIObject['root'].protocol("WM_DELETE_WINDOW", self.stop)
+        self.UIObject['root'].bind(
+            '<Destroy>',
+            lambda event: self.exit() if event.widget is self.UIObject.get('root') else None,
+            add='+',
+        )
         self._tree_init_line()
 
     # ========== 辅助计算方法 ==========
@@ -2131,7 +2289,7 @@ class BaseTerminalUI:
         """加载历史日志，子类需实现具体从何处读取"""
         pass
 
-    def tree_add_line(self, data, flagInit=False):
+    def tree_add_line(self, data, flagInit=False, defer_scroll=False):
         """添加一行日志，子类可按需覆盖"""
         res_data = re.sub(r'\033\[[\d;]*m?', '', data)
         res_data = res_data.encode(encoding='gb2312', errors='replace').decode(encoding='gb2312', errors='replace')
@@ -2140,11 +2298,25 @@ class BaseTerminalUI:
         if len(res_data.replace(' ', '')) > 0:
             try:
                 iid = self.UIObject['tree'].insert('', tkinter.END, text=res_data, values=(res_data,))
-                keep_tree_thin(self.UIObject['tree'])
-                if self.UIData.get('flag_tree_is_bottom', True):
-                    self.UIObject['tree'].see(iid)
+                self.UIData['_last_tree_iid'] = iid
+                if not defer_scroll:
+                    keep_tree_thin(self.UIObject['tree'])
+                    if self.UIData.get('flag_tree_is_bottom', True):
+                        self.UIObject['tree'].see(iid)
             except Exception:
                 pass
+
+    def flush_tree_view(self):
+        """批次末尾统一裁剪与滚动，避免每条日志重绘一次 Treeview。"""
+        last_iid = self.UIData.pop('_last_tree_iid', None)
+        if last_iid is None or 'tree' not in self.UIObject:
+            return
+        try:
+            keep_tree_thin(self.UIObject['tree'])
+            if self.UIData.get('flag_tree_is_bottom', True):
+                self.UIObject['tree'].see(last_iid)
+        except Exception:
+            pass
 
     # ========== 浏览器辅助（子类可用） ==========
     def _show_url_webbrowser(self, url):
@@ -2465,9 +2637,10 @@ class OlivOSTerminalUI(BaseTerminalUI):
         try:
             while tmp_count_old < tmp_count_new:
                 for line in self.root.UIObject['root_OlivOS_terminal_data'][tmp_count_old:tmp_count_new]:
-                    self.tree_add_line(line)
+                    self.tree_add_line(line, defer_scroll=True)
                 tmp_count_old = tmp_count_new
                 tmp_count_new = len(self.root.UIObject['root_OlivOS_terminal_data'])
+            self.flush_tree_view()
         except Exception as error:
             self._report_log_display_error(error, 'history')
 
@@ -2513,7 +2686,7 @@ class OlivOSTerminalUI(BaseTerminalUI):
             # 诊断输出失败也不能中断后续日志的显示。
             pass
 
-    def tree_add_line(self, data):
+    def tree_add_line(self, data, defer_scroll=False):
         """重写日志添加，支持等级过滤和带时间戳的格式"""
         stage = 'format'
         try:
@@ -2539,11 +2712,26 @@ class OlivOSTerminalUI(BaseTerminalUI):
                     values=(display_str,),
                     tag=log_level
                 )
-                stage = 'trim'
-                keep_tree_thin(self.UIObject['tree'])
-                if self.UIData.get('flag_tree_is_bottom', True):
-                    stage = 'scroll'
-                    self.UIObject['tree'].see(iid)
+                self.UIData['_last_tree_iid'] = iid
+                if not defer_scroll:
+                    stage = 'trim'
+                    keep_tree_thin(self.UIObject['tree'])
+                    if self.UIData.get('flag_tree_is_bottom', True):
+                        stage = 'scroll'
+                        self.UIObject['tree'].see(iid)
+        except Exception as error:
+            self._report_log_display_error(error, stage)
+
+    def flush_tree_view(self):
+        last_iid = self.UIData.pop('_last_tree_iid', None)
+        if last_iid is None or 'tree' not in self.UIObject:
+            return
+        stage = 'trim'
+        try:
+            keep_tree_thin(self.UIObject['tree'])
+            if self.UIData.get('flag_tree_is_bottom', True):
+                stage = 'scroll'
+                self.UIObject['tree'].see(last_iid)
         except Exception as error:
             self._report_log_display_error(error, stage)
 
@@ -2601,9 +2789,10 @@ class VirtualTerminalUI(BaseTerminalUI):
     def _tree_init_line(self):
         if self.bot.hash in self.root.UIObject.get('root_virtual_terminal_terminal_data', {}):
             for line in self.root.UIObject['root_virtual_terminal_terminal_data'][self.bot.hash]:
-                self.tree_add_line(line)
+                self.tree_add_line(line, defer_scroll=True)
+            self.flush_tree_view()
 
-    def tree_add_line(self, data, user_conf=None):
+    def tree_add_line(self, data, user_conf=None, defer_scroll=False):
         """重写以显示用户信息头"""
         res_data = data['data']
         if user_conf is None:
@@ -2616,14 +2805,16 @@ class VirtualTerminalUI(BaseTerminalUI):
             header = f"<{user_conf['user_name']}> ({user_conf['user_id']}) -> ({t('Group')}: {user_conf['target_id']})"
         header = header.replace('\r\n', '\n')
         full = f"{header}\n{res_data}\n{'-'*25}"
+        last_iid = None
         for line in full.split('\n'):
             try:
-                iid = self.UIObject['tree'].insert('', tkinter.END, text=line, values=(line,))
-                keep_tree_thin(self.UIObject['tree'])
-                if self.UIData.get('flag_tree_is_bottom', True):
-                    self.UIObject['tree'].see(iid)
+                last_iid = self.UIObject['tree'].insert('', tkinter.END, text=line, values=(line,))
             except Exception:
                 pass
+        if last_iid is not None:
+            self.UIData['_last_tree_iid'] = last_iid
+            if not defer_scroll:
+                self.flush_tree_view()
 
     def exit(self):
         self.root.UIObject['root_virtual_terminal_terminal'].pop(self.bot.hash, None)
@@ -2645,8 +2836,6 @@ class VirtualTerminalUI(BaseTerminalUI):
             self._init_style()
             self._build_edit_fields()
             self._build_save_button()
-            self.UIObject['root'].mainloop()
-            self.stop()
 
         def _build_main_window(self):
             self.UIObject['root'] = tkinter.Toplevel(
@@ -2947,7 +3136,11 @@ class shallow(object):
                 return None
 
     def start(self):
-        image = Image.open(self.image)
+        try:
+            _ensure_favoricon()
+            image = Image.open(self.image)
+        except Exception:
+            image = Image.open(io.BytesIO(base64.b64decode(OlivOS.data.favoricon)))
         self.refreshData()
         self.UIObject['shallow_root'] = pystray.Icon(
             name=self.name,
@@ -3105,17 +3298,26 @@ class pluginManageUI(object):
 
         # self.UIObject['root'].protocol("WM_DELETE_WINDOW", self.exit)
 
-        self.UIObject['root'].iconbitmap('./resource/tmp_favoricon.ico')
+        _safe_iconbitmap(self.UIObject['root'])
         self.UIObject['root'].protocol("WM_DELETE_WINDOW", self.stop)
-
-        self.UIObject['root'].mainloop()
+        self.UIObject['root'].bind(
+            '<Destroy>',
+            lambda event: self.exit() if event.widget is self.UIObject.get('root') else None,
+            add='+',
+        )
 
     def stop(self):
         self.exit()
-        self.UIObject['root'].destroy()
+        root_win = self.UIObject.get('root')
+        if root_win is not None:
+            try:
+                if root_win.winfo_exists():
+                    root_win.destroy()
+            except Exception:
+                pass
 
     def exit(self):
-        self.root.UIObject['root_plugin_edit'].pop(self.key)
+        self.root.UIObject['root_plugin_edit'].pop(self.key, None)
 
     def lift(self):
         self.UIObject['root'].lift()
@@ -3388,7 +3590,7 @@ class pluginManageUI(object):
         priority_entry.bind('<Return>', lambda event: commit_priority_input())
         dialog.bind('<Escape>', lambda event: close_dialog())
         dialog.protocol('WM_DELETE_WINDOW', close_dialog)
-        dialog.iconbitmap('./resource/tmp_favoricon.ico')
+        _safe_iconbitmap(dialog)
 
     def treeSelect(self, name, event):
         if name == 'tree':
@@ -3529,8 +3731,43 @@ def get_tree_force(tree_obj: ttk.Treeview):
 def keep_tree_thin(tree_obj: ttk.Treeview, max_num: int = gTerminalDataMax, step_num: int = gTerminalDataStep):
     items = tree_obj.get_children()
     if len(items) > max_num:
-        for i in range(min(max_num, step_num)):
-            tree_obj.delete(items[i])
+        excess = max(len(items) - max_num, min(max_num, step_num))
+        to_delete = items[:min(len(items), excess)]
+        if len(to_delete) == 1:
+            tree_obj.delete(to_delete[0])
+        elif to_delete:
+            try:
+                tree_obj.delete(*to_delete)
+            except TypeError:
+                for item in to_delete:
+                    tree_obj.delete(item)
+
+
+def _ensure_favoricon(icon_path='./resource/tmp_favoricon.ico'):
+    if os.path.isfile(icon_path):
+        return icon_path
+    try:
+        releaseBase64Data(
+            os.path.dirname(icon_path) or './resource',
+            os.path.basename(icon_path),
+            OlivOS.data.favoricon,
+        )
+        if os.path.isfile(icon_path):
+            return icon_path
+    except Exception:
+        pass
+    return password_dialog_icon()
+
+
+def _safe_iconbitmap(window, icon_path='./resource/tmp_favoricon.ico'):
+    resolved = _ensure_favoricon(icon_path)
+    if not resolved:
+        return False
+    try:
+        window.iconbitmap(resolved)
+        return True
+    except Exception:
+        return False
 
 
 def releaseBase64Data(dir_path, file_name, base64_data):
@@ -3657,7 +3894,8 @@ def show_password_dialog(master, password, migrated=False, on_ready=None):
         place_label(subtitle, 24, 52, fg=palette['hint'])
         place_label(t('Current WebUI password'), 24, 88, fg=palette['hint'])
 
-        value = tkinter.StringVar(window, value=password)
+        secret_box = [password]
+        value = tkinter.StringVar(window, value=secret_box[0])
         # 白色底框提供左右留白，输入框本身只读但仍可选中，方便手动复制或核对。
         field = tkinter.Frame(window, bg=palette['field'], bd=0, highlightthickness=0)
         field.place(x=24, y=108, width=432, height=44)
@@ -3675,7 +3913,7 @@ def show_password_dialog(master, password, migrated=False, on_ready=None):
         def copy_password():
             try:
                 window.clipboard_clear()
-                window.clipboard_append(password)
+                window.clipboard_append(secret_box[0])
                 window.update_idletasks()
                 status.set(t('Password copied; do not paste it into group chats, logs, or other public places.'))
             except tkinter.TclError:
@@ -3683,9 +3921,23 @@ def show_password_dialog(master, password, migrated=False, on_ready=None):
             entry.selection_range(0, tkinter.END)
             entry.focus_set()
 
+        def _cleanup_password_dialog(event=None):
+            if event is not None and event.widget is not window:
+                return
+            secret_box[0] = ''
+            try:
+                value.set('')
+            except Exception:
+                pass
+            try:
+                gPasswordDialogWindows.remove(window)
+            except ValueError:
+                pass
+
         place_button(t('Copy password'), copy_password, 24, 194, 132, True)
         place_button(t('Close'), window.destroy, 346, 194, 110, False)
         window.bind('<Escape>', lambda event: window.destroy())
+        window.bind('<Destroy>', _cleanup_password_dialog, add='+')
         window.protocol('WM_DELETE_WINDOW', window.destroy)
         window.update_idletasks()
         window.lift()

@@ -619,7 +619,12 @@ class HostUI(object):
         # 这个数据加载过程会在后续多次反复执行
         self.tree_load()
 
-        self.UIObject['root'].iconbitmap('./resource/tmp_favoricon.ico')
+        try:
+            if not os.path.exists('./resource/tmp_favoricon.ico'):
+                releaseBase64Data('./resource', 'tmp_favoricon.ico', OlivOS.data.favoricon)
+            self.UIObject['root'].iconbitmap('./resource/tmp_favoricon.ico')
+        except (tkinter.TclError, OSError):
+            pass
 
         if self.rootMode:
             self.UIObject['root'].mainloop()
@@ -1209,7 +1214,7 @@ class TreeEditUI(object):
                         'enable',
                         True
                     )
-                type_this = self.get_type_name(
+                type_this = self.get_type_id(
                     tmp_platform_platform,
                     tmp_platform_sdk,
                     tmp_platform_model,
@@ -1348,7 +1353,12 @@ class TreeEditUI(object):
         self.tree_edit_UI_Entry_update(self.action, 'init')
         self.tree_edit_UI_Combobox_update(self.action, 'init')
 
-        self.UIObject['edit_root'].iconbitmap('./resource/tmp_favoricon.ico')
+        try:
+            if not os.path.exists('./resource/tmp_favoricon.ico'):
+                releaseBase64Data('./resource', 'tmp_favoricon.ico', OlivOS.data.favoricon)
+            self.UIObject['edit_root'].iconbitmap('./resource/tmp_favoricon.ico')
+        except (tkinter.TclError, OSError):
+            pass
 
     def _fill_qr_credentials(self, credentials, app_secret=None):
         items = (
@@ -1411,7 +1421,16 @@ class TreeEditUI(object):
             if action == '<Leave>':
                 self.UIObject[name].configure(bg=self.UIConfig['color_003'])
 
+    def _destroy_widget(self, key):
+        widget = self.UIObject.pop(key, None)
+        if widget is not None:
+            try:
+                widget.destroy()
+            except Exception:
+                pass
+
     def tree_UI_Button_init(self, name, text, command, x, y, width, height):
+        self._destroy_widget(name)
         self.UIObject[name] = tkinter.Button(
             self.UIObject['edit_root'],
             text=text,
@@ -1433,6 +1452,7 @@ class TreeEditUI(object):
         )
 
     def tree_edit_UI_Label_init(self, obj_root, obj_name, x, y, width, height, title=''):
+        self._destroy_widget(obj_name)
         self.UIObject[obj_name] = tkinter.Label(
             self.UIObject[obj_root],
             text=title
@@ -1449,6 +1469,8 @@ class TreeEditUI(object):
         )
 
     def tree_edit_UI_Entry_init(self, obj_root, obj_name, str_name, x, y, width, height, action, title='', mode='NONE'):
+        self._destroy_widget(obj_name + '=Label')
+        self._destroy_widget(obj_name)
         self.UIObject[obj_name + '=Label'] = tkinter.Label(
             self.UIObject[obj_root],
             text=title
@@ -1488,6 +1510,8 @@ class TreeEditUI(object):
         )
 
     def tree_edit_UI_Combobox_init(self, obj_root, obj_name, str_name, x, y, width, height, action, title=''):
+        self._destroy_widget(obj_name + '=Label')
+        self._destroy_widget(obj_name)
         self.UIObject[obj_name + '=Label'] = tkinter.Label(
             self.UIObject[obj_root],
             text=title
@@ -1588,14 +1612,17 @@ class TreeEditUI(object):
         return tree_edit_UI_qsign_list_set
 
     def tree_edit_UI_Combobox_update(self, action, con_action):
+        for persistent_item in ('edit_root_Button_qqguild_qr_bind', 'edit_root_qr_hint'):
+            try:
+                self.UIObject[persistent_item].place_forget()
+            except Exception:
+                pass
         for item_this in [
             'edit_root_Entry_ID',
             'edit_root_Entry_Password',
             'edit_root_Entry_Server_host',
             'edit_root_Entry_Server_port',
             'edit_root_Entry_Server_access_token',
-            'edit_root_Button_qqguild_qr_bind',
-            'edit_root_qr_hint',
             'edit_root_Entry_Webhook_callback',
             'edit_root_Button_Webhook_copy',
             'edit_root_Label_type_note_2',
@@ -1615,14 +1642,8 @@ class TreeEditUI(object):
             'edit_root_Button_qsign_list_set_+',
             'edit_root_Button_qsign_list_set_-'
         ] + self.UIData['edit_root_Entry_qsign_list']:
-            try:
-                self.UIObject[item_this].place_forget()
-            except Exception:
-                pass
-            try:
-                self.UIObject[item_this + '=Label'].place_forget()
-            except Exception:
-                pass
+            self._destroy_widget(item_this)
+            self._destroy_widget(item_this + '=Label')
         if con_action == 'init':
             self.UIObject['edit_root_Combobox_Account_type']['value'] = tuple(
                 self.UIData['edit_root_Combobox_dict']['type_display_list']
@@ -1904,13 +1925,12 @@ class TreeEditUI(object):
                                         )
                                     )
                     if con_action == 'qsign_protocal':
-                        if action == 'update':
-                            if tmp_qsign_protocal in self.UIData['edit_root_Combobox_qsign_protocal_list']:
-                                self.UIObject['edit_root_Combobox_qsign_protocal'].current(
-                                    self.UIData['edit_root_Combobox_qsign_protocal_list'].index(
-                                        tmp_qsign_protocal
-                                    )
+                        if tmp_qsign_protocal in self.UIData['edit_root_Combobox_qsign_protocal_list']:
+                            self.UIObject['edit_root_Combobox_qsign_protocal'].current(
+                                self.UIData['edit_root_Combobox_qsign_protocal_list'].index(
+                                    tmp_qsign_protocal
                                 )
+                            )
                     tmp_qsign_protocal = self.UIData['edit_root_Combobox_qsign_protocal_StringVar'].get()
                     count += 1
                     if tmp_qsign_protocal in self.UIData['edit_root_Combobox_qsign_protocal_list_exemod']:
@@ -2068,7 +2088,7 @@ class TreeEditUI(object):
                         str(self.UIData['Account_data'][self.hash_key].post_info.port))
                     self.UIData['edit_root_Entry_Server_access_token_StringVar'].set(
                         self.UIData['Account_data'][self.hash_key].post_info.access_token)
-                    type_this = self.get_type_name(
+                    type_this = self.get_type_id(
                         str(self.UIData['Account_data'][self.hash_key].platform['platform']),
                         str(self.UIData['Account_data'][self.hash_key].platform['sdk']),
                         str(self.UIData['Account_data'][self.hash_key].platform['model']),
@@ -2148,7 +2168,7 @@ class TreeEditUI(object):
                                 tmp_i = 10
                             self.UIData['edit_root_Entry_qsign_num'] = tmp_i
 
-    def get_type_name(
+    def get_type_id(
         self,
         platform_platform,
         platform_sdk,
@@ -2157,6 +2177,7 @@ class TreeEditUI(object):
         server_type
     ):
         res = None
+        flag_hit = False
         list_data_check = [
             platform_platform,
             platform_sdk,
@@ -2177,6 +2198,23 @@ class TreeEditUI(object):
                 break
         if flag_hit:
             res = type_this
+        return res
+
+    def get_type_name(
+        self,
+        platform_platform,
+        platform_sdk,
+        platform_model,
+        server_auto,
+        server_type
+    ):
+        res = self.get_type_id(
+            platform_platform,
+            platform_sdk,
+            platform_model,
+            server_auto,
+            server_type
+        )
         return OlivOS.accountMetadataAPI.getAccountLabel(res)
 
 
