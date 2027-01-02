@@ -2736,20 +2736,20 @@ def test_external_theme_cards_show_origin_delete_and_reload_notice(browser, navi
           hasDelete: Boolean(card.querySelector('.theme-card-delete')),
         }));
     """)
-    assert [card['id'] for card in cards[:15]] == [
+    assert [card['id'] for card in cards[:16]] == [
         'classic', 'olivos-avant-garde', 'fluent', 'olivos-tech',
         'olivos-neo-brutalism', 'dashboard', 'console', 'dense-ai', 'dense-ai-plus',
         'tactical-terminal', 'prts', 'metro', 'golden-strawberry', 'delicious-fruit',
-        'lanota',
+        'lanota', 'arcaea',
     ]
-    assert [card['id'] for card in cards[15:]] == ['demo-user-theme', 'demo-plugin-theme']
+    assert [card['id'] for card in cards[16:]] == ['demo-user-theme', 'demo-plugin-theme']
     assert all(card['tag'] == 'DIV' for card in cards)
     assert all(card['origin'] == 'builtin' and not card['hasDelete']
-               and card['originLabel'] == '' for card in cards[:15])
-    assert cards[15]['origin'] == 'user' and cards[15]['originLabel'] == '用户添加'
-    assert cards[15]['hasDelete'] is True
-    assert cards[16]['origin'] == 'plugin' and cards[16]['originLabel'] == '来自插件：DemoPlugin'
+               and card['originLabel'] == '' for card in cards[:16])
+    assert cards[16]['origin'] == 'user' and cards[16]['originLabel'] == '用户添加'
     assert cards[16]['hasDelete'] is True
+    assert cards[17]['origin'] == 'plugin' and cards[17]['originLabel'] == '来自插件：DemoPlugin'
+    assert cards[17]['hasDelete'] is True
     overflow = driver.execute_script('''
         return [...document.querySelectorAll('#theme-list .theme-card')]
           .filter((card) => card.dataset.themeOrigin !== 'builtin')
@@ -2800,7 +2800,7 @@ def test_external_theme_cards_show_origin_delete_and_reload_notice(browser, navi
     browser.click('#theme-list .theme-card[data-theme-id="demo-plugin-theme"] .theme-card-delete')
     browser.wait.until(lambda _: driver.execute_script(
         "return document.readyState === 'complete' && state.page === 'themes' && "
-        "document.querySelectorAll('#theme-list .theme-card').length === 16 && "
+        "document.querySelectorAll('#theme-list .theme-card').length === 17 && "
         "![...document.querySelectorAll('#theme-list .theme-card')].some("
         "(card) => card.dataset.themeId === 'demo-plugin-theme')"))
     assert not (themes_dir / 'demo-plugin-theme').exists()
@@ -2808,7 +2808,7 @@ def test_external_theme_cards_show_origin_delete_and_reload_notice(browser, navi
     browser.click('#theme-list .theme-card[data-theme-id="demo-user-theme"] .theme-card-delete')
     browser.wait.until(lambda _: driver.execute_script(
         "return document.readyState === 'complete' && state.page === 'themes' && "
-        "document.querySelectorAll('#theme-list .theme-card').length === 15"))
+        "document.querySelectorAll('#theme-list .theme-card').length === 16"))
     assert not user_dir.exists()
 
 

@@ -83,7 +83,9 @@ def test_builtin_theme_ids_match_expected():
         'golden-strawberry',
         'delicious-fruit',
         'lanota',
+        'arcaea',
     )
+    assert themeBundleAPI.BUILTIN_THEME_IDS == themeBundleAPI.builtin_theme_ids()
 
 
 def test_install_directory_writes_library_metadata_and_notifies(tmp_path):

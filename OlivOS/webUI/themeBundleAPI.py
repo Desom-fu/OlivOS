@@ -188,6 +188,7 @@ BUILTIN_THEME_IDS = (
     'golden-strawberry',
     'delicious-fruit',
     'lanota',
+    'arcaea',
 )
 
 
