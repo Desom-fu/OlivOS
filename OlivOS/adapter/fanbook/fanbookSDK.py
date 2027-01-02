@@ -88,8 +88,8 @@ class api_templet(object):
                 'User-Agent': OlivOS.infoAPI.OlivOS_Header_UA
             }
 
-            msg_res = req.request(
-                "POST", send_url, headers=headers, data=payload,
+            msg_res = OlivOS.webTool.pooled_request(
+                "POST", send_url, req_module=req, headers=headers, data=payload,
                 timeout=OlivOS.webTool.OlivOS_http_timeout
             )
 

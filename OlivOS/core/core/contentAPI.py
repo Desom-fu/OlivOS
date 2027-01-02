@@ -288,6 +288,11 @@ def get_Event_from_fake_SDK(target_event):
     target_event.platform['sdk'] = target_event.sdk_event.bot_info.platform['sdk']
     target_event.platform['platform'] = target_event.sdk_event.bot_info.platform['platform']
     target_event.platform['model'] = target_event.sdk_event.bot_info.platform['model']
+    if (
+        target_event.platform['sdk'] == 'onebot'
+        and target_event.platform['model'] in OlivOS.milkyAutoServerAPI.gCheckList
+    ):
+        target_event.platform['sdk'] = 'milky'
     target_event.bot_info = target_event.sdk_event.bot_info
     target_event.plugin_info['message_mode_rx'] = 'olivos_para'
     if target_event.platform['platform'] in OlivOS.messageAPI.dictMessageType:

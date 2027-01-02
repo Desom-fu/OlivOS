@@ -199,6 +199,14 @@ _  / / /_  /  __  / __ | / /_  / / /____ \
                     rx_packet_data = main_control.control_queue.get(timeout=wait_timeout)
                 except queue.Empty:
                     continue
+                except TypeError:
+                    if main_control.control_queue.empty():
+                        time.sleep(main_control.scan_interval)
+                        continue
+                    try:
+                        rx_packet_data = main_control.control_queue.get(block=False)
+                    except queue.Empty:
+                        continue
                 except Exception:
                     continue
             else:

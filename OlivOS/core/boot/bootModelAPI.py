@@ -279,10 +279,15 @@ def handle_onebot_v12_link(ctx, model_conf, mode):
 
 
 def handle_milky_auto(ctx, model_conf, mode):
-    bot_keys = [
-        key for key, _bot in iter_bot_infos(
-            ctx, 'onebot', OlivOS.milkyAutoServerAPI.gCheckList, 'auto')
-    ]
+    bot_keys = list(dict.fromkeys(
+        [
+            key for key, _bot in iter_bot_infos(
+                ctx, 'onebot', OlivOS.milkyAutoServerAPI.gCheckList, 'auto')
+        ] + [
+            key for key, _bot in iter_bot_infos(
+                ctx, 'milky', OlivOS.milkyAutoServerAPI.gCheckList, 'auto')
+        ]
+    ))
     if not bot_keys:
         return ModelResult.SKIP
     _start_link_bots(

@@ -754,7 +754,7 @@ ADAPTER_BUSINESS_CASES = {
             'get_group_member_list': adapter_action('get_group_member_list', 'get_group_member_list', (7,), (7,)),
         },
     ),
-    # Milky：入站通知能力完整；出站仍受 SDK 标记与 Event 路由不一致影响，故显式豁免。
+    # Milky：入站通知能力与出站消息路由均已打通（sdk='milky'）。
     'milkySDK': NS(
         inbound={
             'group_message': inbound('group_message', group_id='7', user_id='42'),
@@ -770,12 +770,11 @@ ADAPTER_BUSINESS_CASES = {
             'poke': inbound('poke', target_id='10001'),
             'lifecycle': inbound('lifecycle', action='disable'),
         },
-        outbound={},
-        exemptions={
-            'reply_group': 'Event reports sdk=onebot while API.Event routes milky by sdk=milky',
-            'send_group': 'Event reports sdk=onebot while API.Event routes milky by sdk=milky',
-            'reply_private': 'Event reports sdk=onebot while API.Event routes milky by sdk=milky',
-            'send_private': 'Event reports sdk=onebot while API.Event routes milky by sdk=milky',
+        outbound={
+            'reply_group': outbound('send_group_msg'),
+            'send_group': outbound('send_group_msg'),
+            'reply_private': outbound('send_private_msg', event='private_message'),
+            'send_private': outbound('send_private_msg', event='private_message'),
         },
     ),
     # 虚拟终端：群/私聊消息进出站统一走 send_msg。

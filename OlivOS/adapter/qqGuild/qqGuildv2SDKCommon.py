@@ -59,20 +59,12 @@ _HTTP_SESSION = None
 
 
 def _get_http_session():
-    global _HTTP_SESSION
-    with _HTTP_SESSION_LOCK:
-        if _HTTP_SESSION is None:
-            session = req.Session()
-            adapter = req.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32)
-            session.mount('http://', adapter)
-            session.mount('https://', adapter)
-            _HTTP_SESSION = session
-        return _HTTP_SESSION
+    return OlivOS.webTool.get_http_session()
 
 
 def _http_request(method, url, **kwargs):
     if req.request is _DEFAULT_REQ_REQUEST:
-        return _get_http_session().request(method, url, **kwargs)
+        return OlivOS.webTool.pooled_request(method, url, req_module=req, **kwargs)
     return req.request(method, url, **kwargs)
 
 
@@ -2485,7 +2477,7 @@ class API_common(object):
             self.res = None
             self.res_code = None
             try:
-                response = req.request(
+                response = _http_request(
                     'PUT', self.upload_url,
                     headers={'Content-Type': self.content_type},
                     data=self.file_data,

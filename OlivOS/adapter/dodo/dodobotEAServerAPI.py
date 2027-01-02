@@ -70,9 +70,15 @@ class server(OlivOS.API.Proc_templet):
                 'Content-Type': 'application/json',
                 'User-Agent': 'OlivOS/0.0.1'
             }
-            msg_res = req.request("GET", OlivOS.dodobotEASDK.post_host + ':' + str(
-                OlivOS.dodobotEASDK.post_port) + '/GetAccounts', headers=headers, data='',
-                timeout=OlivOS.webTool.OlivOS_http_timeout)
+            msg_res = OlivOS.webTool.pooled_request(
+                "GET",
+                OlivOS.dodobotEASDK.post_host + ':' + str(
+                    OlivOS.dodobotEASDK.post_port) + '/GetAccounts',
+                req_module=req,
+                headers=headers,
+                data='',
+                timeout=OlivOS.webTool.OlivOS_http_timeout
+            )
             try:
                 msg_res_obj = json.loads(msg_res.text)
                 if 'Code' in msg_res_obj:
@@ -97,12 +103,16 @@ class server(OlivOS.API.Proc_templet):
         asyncio.run(self.run_websockets_rx_connect())
 
     async def run_websockets_rx_connect(self):
+        backoff = 1.0
         while True:
+            connected = False
             try:
                 async with websockets.connect(OlivOS.dodobotEASDK.websocket_host + ':' + str(
                         OlivOS.dodobotEASDK.websocket_port)) as websocket:
                     with self._active_links.get_lock():
                         self._active_links.value += 1
+                    connected = True
+                    backoff = 1.0
                     while True:
                         tmp_recv_pkg = None
                         tmp_recv_pkg_data = None
@@ -137,9 +147,13 @@ class server(OlivOS.API.Proc_templet):
                                     sdk_event = OlivOS.dodobotEASDK.event(tmp_recv_pkg_data, sdk_bot_info_this)
                                     tx_packet_data = OlivOS.pluginAPI.shallow.rx_packet(sdk_event)
                                     self.Proc_info.tx_queue.put(tx_packet_data, block=False)
+            except asyncio.CancelledError:
+                raise
             except Exception:
-                time.sleep(self.Proc_info.scan_interval)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2.0, 30.0)
                 tmp_recv_pkg_data = None
             finally:
-                with self._active_links.get_lock():
-                    self._active_links.value = max(0, self._active_links.value - 1)
+                if connected:
+                    with self._active_links.get_lock():
+                        self._active_links.value = max(0, self._active_links.value - 1)

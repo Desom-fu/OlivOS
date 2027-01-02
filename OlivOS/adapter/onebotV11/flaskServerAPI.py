@@ -14,6 +14,9 @@ _  / / /_  /  __  / __ | / /_  / / /____ \
 @Desc      :   None
 '''
 
+import hashlib
+import hmac
+import ipaddress
 import socket
 import threading
 import time
@@ -26,6 +29,7 @@ from flask import request
 import OlivOS
 
 modelName = 'flaskServerAPI'
+MAX_BODY_BYTES = 4 * 1024 * 1024
 
 # WebUI 在 init 列表里早于 flask 启动；用模块级登记，避免只靠 host.runtime 才能读到上报。
 _http_post_servers = []
@@ -96,7 +100,10 @@ class server(OlivOS.API.Proc_templet):
         scan_interval=0.001,
         dead_interval=16,
         Flask_server_xpath='/OlivOSMsgApi',
-        bot_info_dict=None
+        bot_info_dict=None,
+        secret=None,
+        strict_signature=False,
+        max_body_bytes=MAX_BODY_BYTES,
     ):
         OlivOS.API.Proc_templet.__init__(
             self,
@@ -115,6 +122,9 @@ class server(OlivOS.API.Proc_templet):
         self.Proc_config['Flask_server_methods'] = Flask_server_methods
         self.Proc_config['Flask_server_host'] = Flask_host
         self.Proc_config['Flask_server_port'] = Flask_port
+        self.Proc_config['secret'] = OlivOS.webTool.normalize_access_token(secret)
+        self.Proc_config['strict_signature'] = bool(strict_signature)
+        self.Proc_config['max_body_bytes'] = int(max_body_bytes or MAX_BODY_BYTES)
         self.Proc_config['config'] = self.config_T(debug_mode)
         # 监听对象要在热停止时显式 stop：StoppableThread.terminate 只会异步抛 SystemExit，
         # 事件循环阻塞在等待 I/O 时收不到，旧监听会继续霸占端口并被新实例顶出活动登记表。
@@ -228,7 +238,79 @@ class server(OlivOS.API.Proc_templet):
 
     def app(self):
         self.Proc_config['Flask_app'] = Flask(self.Proc_config['Flask_namespace'])
+        self.Proc_config['Flask_app'].config['MAX_CONTENT_LENGTH'] = self.Proc_config['max_body_bytes']
         return self.Proc_config['Flask_app']
+
+    @staticmethod
+    def _is_loopback_host(host):
+        text = str(host or '').strip().strip('[]').lower()
+        if text in ('localhost', '127.0.0.1', '::1'):
+            return True
+        try:
+            return ipaddress.ip_address(text).is_loopback
+        except ValueError:
+            return False
+
+    def _resolve_post_secrets(self, sdk_event):
+        """收集生效的 HMAC-SHA1 secret 列表（支持服务端全局 secret 与账号级 secret）。"""
+        secrets_list = []
+        server_secret = self.Proc_config.get('secret')
+        if server_secret:
+            secrets_list.append(server_secret)
+        self_id = str(sdk_event.base_info.get('self_id', '')) if sdk_event and sdk_event.active else ''
+        for bot in self._post_accounts.values():
+            if self_id and str(bot.id) != self_id:
+                continue
+            extends = getattr(bot, 'extends', None)
+            if isinstance(extends, dict):
+                for key in ('http_post_secret', 'post_secret', 'secret'):
+                    val = OlivOS.webTool.normalize_access_token(extends.get(key))
+                    if val and val != 'NONEED' and val not in secrets_list:
+                        secrets_list.append(val)
+        return secrets_list
+
+    def _resolve_fallback_tokens(self, sdk_event):
+        """若请求主动携带 X-Signature 且未单独配置 post_secret，兼容使用账号非占位 access_token 验签。"""
+        tokens = []
+        self_id = str(sdk_event.base_info.get('self_id', '')) if sdk_event and sdk_event.active else ''
+        for bot in self._post_accounts.values():
+            if self_id and str(bot.id) != self_id:
+                continue
+            token = OlivOS.webTool.normalize_access_token(getattr(bot.post_info, 'access_token', None))
+            if token and token != 'NONEED' and token not in tokens:
+                tokens.append(token)
+        return tokens
+
+    @staticmethod
+    def _verify_hmac_sha1(raw_body, signature_header, secret):
+        if not signature_header or not secret:
+            return False
+        sig = str(signature_header).strip()
+        if sig.lower().startswith('sha1='):
+            sig = sig[5:].strip()
+        expected = hmac.new(str(secret).encode('utf-8'), raw_body, hashlib.sha1).hexdigest()
+        return hmac.compare_digest(expected.lower(), sig.lower())
+
+    def _warn_if_exposed_without_secret(self):
+        host = self.Proc_config.get('Flask_server_host')
+        if self._is_loopback_host(host):
+            return
+        if self.Proc_config.get('strict_signature'):
+            return
+        if self.Proc_config.get('secret'):
+            return
+        for bot in self._post_accounts.values():
+            extends = getattr(bot, 'extends', None)
+            if isinstance(extends, dict) and any(
+                OlivOS.webTool.normalize_access_token(extends.get(k)) not in (None, 'NONEED')
+                for k in ('http_post_secret', 'post_secret', 'secret')
+            ):
+                return
+        self.log(
+            3,
+            f'[{self.Proc_name}] HTTP POST server listens on non-loopback host [{host}] '
+            'without X-Signature secret; consider configuring http_post_secret or strict_signature=True'
+        )
 
     def set_config(self):
         with self.Proc_config['Flask_app'].app_context():
@@ -237,7 +319,34 @@ class server(OlivOS.API.Proc_templet):
                 methods=self.Proc_config['Flask_server_methods']
             )
             def Flask_server_func(sdk_path, platform_path, model_path):
-                sdk_event = OlivOS.onebotSDK.event(request.get_data(as_text=True))
+                max_bytes = self.Proc_config['max_body_bytes']
+                content_length = request.content_length
+                if content_length is not None and content_length > max_bytes:
+                    return 'Payload Too Large', 413
+                raw_body = request.get_data(cache=False, as_text=False)
+                if len(raw_body) > max_bytes:
+                    return 'Payload Too Large', 413
+                try:
+                    raw_text = raw_body.decode('utf-8')
+                except UnicodeDecodeError:
+                    return 'Bad Request', 400
+
+                sdk_event = OlivOS.onebotSDK.event(raw_text)
+                if not sdk_event.active:
+                    return 'Bad Request', 400
+
+                sig_header = request.headers.get('X-Signature')
+                configured_secrets = self._resolve_post_secrets(sdk_event)
+                strict = self.Proc_config.get('strict_signature', False)
+                if configured_secrets or strict or sig_header is not None:
+                    candidates = list(configured_secrets)
+                    if not candidates and sig_header is not None:
+                        candidates = self._resolve_fallback_tokens(sdk_event)
+                    if not sig_header or not candidates:
+                        return 'Unauthorized', 401
+                    if not any(self._verify_hmac_sha1(raw_body, sig_header, s) for s in candidates):
+                        return 'Unauthorized', 401
+
                 sdk_event.platform['sdk'] = sdk_path
                 sdk_event.platform['platform'] = platform_path
                 sdk_event.platform['model'] = model_path
@@ -270,6 +379,7 @@ class server(OlivOS.API.Proc_templet):
         self.app()
         self.set_config()
         self.Proc_config['Flask_app'].config.from_object(self.Proc_config['config'])
+        self._warn_if_exposed_without_secret()
         if self.Proc_config['config'].debug_mode:
             self._log_running()
             try:

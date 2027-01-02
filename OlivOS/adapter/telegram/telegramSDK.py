@@ -86,9 +86,14 @@ class send_telegram_post_json_T(object):
                 'Content-Type': 'application/json',
                 'User-Agent': OlivOS.infoAPI.OlivOS_Header_UA
             }
-            msg_res = req.request(
-                "POST", send_url, headers=headers, data=json_str_tmp,
-                timeout=OlivOS.webTool.OlivOS_http_timeout
+            req_timeout = OlivOS.webTool.OlivOS_http_timeout
+            if self.node_ext == 'getUpdates':
+                poll_timeout = getattr(self.obj, 'timeout', 0) or 0
+                if isinstance(poll_timeout, (int, float)) and poll_timeout > 0:
+                    req_timeout = (5.0, max(20.0, float(poll_timeout) + 10.0))
+            msg_res = OlivOS.webTool.pooled_request(
+                "POST", send_url, req_module=req, headers=headers, data=json_str_tmp,
+                timeout=req_timeout
             )
 
             if self.bot_info.debug_mode:
@@ -299,6 +304,52 @@ def get_Event_from_SDK(target_event):
             pass
     if checkByListAnd([
         not target_event.active,
+        'message' in target_event.sdk_event.json,
+        checkInDictSafe('message', target_event.sdk_event.json, []),
+        checkInDictSafe('from', target_event.sdk_event.json, ['message']),
+        checkInDictSafe('id', target_event.sdk_event.json, ['message', 'from']),
+        checkInDictSafe('chat', target_event.sdk_event.json, ['message']),
+        checkInDictSafe('id', target_event.sdk_event.json, ['message', 'chat']),
+        checkInDictSafe('new_chat_member', target_event.sdk_event.json, ['message']),
+        checkInDictSafe('id', target_event.sdk_event.json, ['message', 'new_chat_member'])
+    ]):
+        target_event.active = True
+        target_event.plugin_info['func_type'] = 'group_member_increase'
+        target_event.data = target_event.group_member_increase(
+            str(target_event.sdk_event.json['message']['chat']['id']),
+            str(target_event.sdk_event.json['message']['from']['id']),
+            str(target_event.sdk_event.json['message']['new_chat_member']['id'])
+        )
+        target_event.data.action = 'invite'
+        return target_event.active
+    if checkByListAnd([
+        not target_event.active,
+        'message' in target_event.sdk_event.json,
+        checkInDictSafe('message', target_event.sdk_event.json, []),
+        checkInDictSafe('from', target_event.sdk_event.json, ['message']),
+        checkInDictSafe('id', target_event.sdk_event.json, ['message', 'from']),
+        checkInDictSafe('chat', target_event.sdk_event.json, ['message']),
+        checkInDictSafe('id', target_event.sdk_event.json, ['message', 'chat']),
+        checkInDictSafe('left_chat_member', target_event.sdk_event.json, ['message']),
+        checkInDictSafe('id', target_event.sdk_event.json, ['message', 'left_chat_member'])
+    ]):
+        target_event.active = True
+        target_event.plugin_info['func_type'] = 'group_member_decrease'
+        target_event.data = target_event.group_member_decrease(
+            str(target_event.sdk_event.json['message']['chat']['id']),
+            str(target_event.sdk_event.json['message']['from']['id']),
+            str(target_event.sdk_event.json['message']['left_chat_member']['id'])
+        )
+        if str(target_event.data.operator_id) == str(target_event.data.user_id):
+            target_event.data.action = 'leave'
+        else:
+            if str(target_event.data.user_id) == str(target_event.base_info['self_id']):
+                target_event.data.action = 'kick_me'
+            else:
+                target_event.data.action = 'kick'
+        return target_event.active
+    if checkByListAnd([
+        not target_event.active,
         checkInDictSafe('message', target_event.sdk_event.json, []),
         checkInDictSafe('chat', target_event.sdk_event.json, ['message']),
         checkInDictSafe('type', target_event.sdk_event.json, ['message', 'chat']),
@@ -395,7 +446,7 @@ def get_Event_from_SDK(target_event):
             'group'
         )
         target_event.data.message_sdk = message_obj
-        target_event.data.message_id = target_event.sdk_event.json['message']['message_id']
+        target_event.data.message_id = str(target_event.sdk_event.json['message']['message_id'])
         target_event.data.raw_message = message_obj
         target_event.data.raw_message_sdk = message_obj
         target_event.data.font = None
@@ -406,51 +457,7 @@ def get_Event_from_SDK(target_event):
         target_event.data.sender['sex'] = 'unknown'
         target_event.data.sender['age'] = 0
         if plugin_event_bot_hash in sdkSubSelfInfo:
-            target_event.data.extend['sub_self_id'] = sdkSubSelfInfo[plugin_event_bot_hash]
-    if checkByListAnd([
-        not target_event.active,
-        'message' in target_event.sdk_event.json,
-        checkInDictSafe('message', target_event.sdk_event.json, []),
-        checkInDictSafe('from', target_event.sdk_event.json, ['message']),
-        checkInDictSafe('id', target_event.sdk_event.json, ['message', 'from']),
-        checkInDictSafe('chat', target_event.sdk_event.json, ['message']),
-        checkInDictSafe('id', target_event.sdk_event.json, ['message', 'chat']),
-        checkInDictSafe('new_chat_member', target_event.sdk_event.json, ['message']),
-        checkInDictSafe('id', target_event.sdk_event.json, ['message', 'new_chat_member'])
-    ]):
-        target_event.active = True
-        target_event.plugin_info['func_type'] = 'group_member_increase'
-        target_event.data = target_event.group_member_increase(
-            str(target_event.sdk_event.json['message']['chat']['id']),
-            str(target_event.sdk_event.json['message']['from']['id']),
-            target_event.sdk_event.json['message']['new_chat_member']['id']
-        )
-        target_event.data.action = 'invite'
-    if checkByListAnd([
-        not target_event.active,
-        'message' in target_event.sdk_event.json,
-        checkInDictSafe('message', target_event.sdk_event.json, []),
-        checkInDictSafe('from', target_event.sdk_event.json, ['message']),
-        checkInDictSafe('id', target_event.sdk_event.json, ['message', 'from']),
-        checkInDictSafe('chat', target_event.sdk_event.json, ['message']),
-        checkInDictSafe('id', target_event.sdk_event.json, ['message', 'chat']),
-        checkInDictSafe('left_chat_member', target_event.sdk_event.json, ['message']),
-        checkInDictSafe('id', target_event.sdk_event.json, ['message', 'left_chat_member'])
-    ]):
-        target_event.active = True
-        target_event.plugin_info['func_type'] = 'group_member_decrease'
-        target_event.data = target_event.group_member_decrease(
-            str(target_event.sdk_event.json['message']['chat']['id']),
-            str(target_event.sdk_event.json['message']['from']['id']),
-            target_event.sdk_event.json['message']['left_chat_member']['id']
-        )
-        if target_event.data.operator_id == target_event.data.user_id:
-            target_event.data.action = 'leave'
-        else:
-            if target_event.data.user_id == target_event.base_info['self_id']:
-                target_event.data.action = 'kick_me'
-            else:
-                target_event.data.action = 'kick'
+            target_event.data.extend['sub_self_id'] = str(sdkSubSelfInfo[plugin_event_bot_hash])
     return target_event.active
 
 
@@ -556,7 +563,10 @@ class event_action(object):
                 res_data['data']['times']['last_sent_time'] = -1
                 res_data['data']['times']['shut_up_timestamp'] = -1
                 res_data['data']['role'] = 'member'
-                tmp_role = init_api_do_mapping_for_dict(raw_obj, ['status', 'role'], str)
+                tmp_role = (
+                    init_api_do_mapping_for_dict(raw_obj, ['status'], str)
+                    or init_api_do_mapping_for_dict(raw_obj, ['status', 'role'], str)
+                )
                 if tmp_role == 'creator':
                     res_data['data']['role'] = 'owner'
                 elif tmp_role == 'administrator':

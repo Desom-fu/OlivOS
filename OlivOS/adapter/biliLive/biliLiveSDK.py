@@ -24,8 +24,8 @@ from aiohttp import cookiejar
 from genericpath import exists
 import json
 
-QRCODE_REQUEST_URL = 'http://passport.bilibili.com/qrcode/getLoginUrl'
-CHECK_LOGIN_RESULT = 'http://passport.bilibili.com/qrcode/getLoginInfo'
+QRCODE_REQUEST_URL = 'https://passport.bilibili.com/qrcode/getLoginUrl'
+CHECK_LOGIN_RESULT = 'https://passport.bilibili.com/qrcode/getLoginInfo'
 SEND_URL = 'https://api.live.bilibili.com/msg/send'
 MUTE_USER_URL = 'https://api.live.bilibili.com/xlive/web-ucenter/v1/banned/AddSilentUser'
 ROOM_SLIENT_URL = 'https://api.live.bilibili.com/xlive/web-room/v1/banned/RoomSilent'
@@ -228,8 +228,8 @@ def send_QRCode_event(hash, path: str, control_queue):
 
 
 class DanmakuPosition(IntEnum):
-    TOP = 5,
-    BOTTOM = 4,
+    TOP = 5
+    BOTTOM = 4
     NORMAL = 1
 
 
@@ -291,7 +291,14 @@ async def aiohttpGet(session: ClientSession, url: str):
 async def aiohttpPost(session: ClientSession, url: str, **data):
     form = aiohttp.FormData()
     for (k, v) in data.items():
-        form.add_field(k, v)
+        if v is None:
+            continue
+        if isinstance(v, (bytes, bytearray)):
+            form.add_field(str(k), v)
+        elif isinstance(v, IntEnum):
+            form.add_field(str(k), str(int(v)))
+        else:
+            form.add_field(str(k), str(v))
     async with session.post(url, data=form) as resp:
         resp.raise_for_status()
         data = await resp.json()

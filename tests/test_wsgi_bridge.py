@@ -220,14 +220,17 @@ def test_virtual_terminal_postapi_http_server_returns_reply_and_stops(monkeypatc
         req = urllib.request.Request(
             f'http://127.0.0.1:{port}/',
             data=json.dumps({'type': 'ping'}).encode('utf-8'),
-            headers={'Content-Type': 'application/json'},
+            headers={
+                'Content-Type': 'application/json',
+                'Authorization': f'Bearer {server.auth_token}',
+            },
             method='POST',
         )
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(req, timeout=5.0) as resp:
             assert resp.status == 200
             assert resp.headers['Content-Type'].startswith('application/json')
-            assert resp.headers['Access-Control-Allow-Origin'] == '*'
+            assert 'Access-Control-Allow-Origin' not in resp.headers
             assert json.loads(resp.read().decode('utf-8')) == {'reply': True}
         packet = tx_queue.get_nowait()
         assert packet[0] == 'terminal-packet'

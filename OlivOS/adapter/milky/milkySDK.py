@@ -17,6 +17,7 @@ import OlivOS
 
 import base64
 import os
+import queue
 import time
 import uuid
 import threading
@@ -202,10 +203,17 @@ def get_Event_from_SDK(target_event: OlivOS.API.Event):
             )
             target_event.data.raw_message = new_msg
             target_event.data.raw_message_sdk = OlivOS.messageAPI.Message_templet('milky_para_rx', new_msg)
-            target_event.data.sender.update(target_event.sdk_event.json['data']['group_member'])
-            if 'sender_id' in target_event.sdk_event.json['data']:
-                target_event.data.sender['id'] = str(target_event.sdk_event.json['data']['sender_id'])
-            target_event.data.sender['name'] = 'temp'
+            temp_data = target_event.sdk_event.json['data']
+            temp_sender = temp_data.get('group_member') or temp_data.get('friend') or {}
+            if isinstance(temp_sender, dict):
+                target_event.data.sender.update(temp_sender)
+            if 'sender_id' in temp_data:
+                target_event.data.sender['id'] = str(temp_data['sender_id'])
+            target_event.data.sender['name'] = (
+                (temp_sender.get('nickname') if isinstance(temp_sender, dict) else None)
+                or (temp_sender.get('card') if isinstance(temp_sender, dict) else None)
+                or 'temp'
+            )
     elif target_event.base_info['type'] == 'message_recall':
         target_event.active = True
         if target_event.sdk_event.json['data']['message_scene'] == 'friend':
@@ -381,13 +389,19 @@ def get_Event_from_SDK(target_event: OlivOS.API.Event):
     elif target_event.base_info['type'] == 'group_whole_mute':
         target_event.active = True
         target_event.plugin_info['func_type'] = 'group_ban'
-        duration = target_event.sdk_event.json['data']['duration']
-        action = 'unban'
-        if duration != 0:
-            action = 'ban'
+        mute_data = target_event.sdk_event.json['data']
+        is_mute = mute_data.get('is_mute')
+        if 'duration' in mute_data and mute_data['duration'] is not None:
+            duration = mute_data['duration']
+        else:
+            duration = -1 if is_mute else 0
+        if is_mute is not None:
+            action = 'ban' if is_mute else 'unban'
+        else:
+            action = 'ban' if duration != 0 else 'unban'
         target_event.data = target_event.group_ban(
-            str(target_event.sdk_event.json['data']['group_id']),
-            str(target_event.sdk_event.json['data']['operator_id']),
+            str(mute_data['group_id']),
+            str(mute_data['operator_id']),
             user_id=0,
             duration=duration,
             action=action
@@ -415,19 +429,24 @@ def get_Event_from_SDK(target_event: OlivOS.API.Event):
         target_event.data.file.update(file_obj)
 
 
-def send_event(action, data, control_queue) -> None:
+def send_event(action, data, control_queue) -> bool:
     if control_queue is not None:
-        control_queue.put(
-            OlivOS.API.Control.packet(
-                action,
-                data
-            ),
-            block=False
-        )
+        try:
+            control_queue.put(
+                OlivOS.API.Control.packet(
+                    action,
+                    data
+                ),
+                block=False
+            )
+            return True
+        except queue.Full:
+            return False
+    return False
 
 
-def send_ws_event(hash, data, control_queue) -> None:
-    send_event(
+def send_ws_event(hash, data, control_queue) -> bool:
+    return send_event(
         'send',
         {
             'target' : {
@@ -443,8 +462,8 @@ def send_ws_event(hash, data, control_queue) -> None:
     )
 
 
-def send_post_event(hash, data, control_queue) -> None:
-    send_event(
+def send_post_event(hash, data, control_queue) -> bool:
+    return send_event(
         'send',
         {
             'target' : {
@@ -463,18 +482,27 @@ def send_post_event(hash, data, control_queue) -> None:
 @dataclass
 class API_template:
     def call(self, bot_hash, control_queue) -> dict:
+        if control_queue is None:
+            return None
+        post_id = None
         try:
             post_id = self.post_id
             data = self.gen_data(post_id)
             ready_for_res(post_id)
-            send_post_event(
+            sent = send_post_event(
                 hash=bot_hash,
                 data=data,
                 control_queue=control_queue
             )
+            if sent is False:
+                return None
             return wait_for_res(post_id)
         except Exception:
             return None
+        finally:
+            if post_id is not None:
+                gResReg.pop(post_id, None)
+                gEveReg.pop(post_id, None)
 
     def gen_data(self, post_id: str) -> dict:
         res = {
@@ -870,10 +898,10 @@ def MilkyMessage(param_name: str):
 
 
 class event(object):
-    def __init__(self, raw):
+    def __init__(self, raw, model='milky_default'):
         self.raw = raw
         self.json = self.event_load(raw)
-        self.platform = {'sdk': 'onebot', 'platform': 'qq', 'model': 'milky_default'}
+        self.platform = {'sdk': 'milky', 'platform': 'qq', 'model': model or 'milky_default'}
         self.base_info = {}
         self.active = False
         if self.json is not None:
@@ -1162,6 +1190,7 @@ class event_action(object):
             # 这里将flag定义为"<notification_type>|<group_id>|<is_filtered>|<notification_seq>"，在加群请求事件中同理
             notification_type, group_id, is_filtered_s, notification_seq = flag.split('|')
             group_id = int(group_id)
+            notification_seq = int(notification_seq)
             is_filtered = False
             if is_filtered_s == 'True':
                 is_filtered = True
@@ -1178,6 +1207,7 @@ class event_action(object):
                     notification_type=notification_type,
                     group_id=group_id,
                     is_filtered=is_filtered,
+                    reason=reason,
                 )
             Action.call(bot_hash, control_queue)
         elif sub_type == 'invite':
@@ -1229,13 +1259,12 @@ class event_action(object):
         if raw_obj is not None:
             if not isinstance(raw_obj, dict):
                 return res_data
-            mlk_obj = milkyType.FriendEntity.from_json(raw_obj)
             res_data['active'] = True
-            res_data['data']['id'] = str(mlk_obj.user_id)
-            res_data['data']['qid'] = mlk_obj.qid
-            res_data['data']['name'] = mlk_obj.nickname
-            res_data['data']['remark'] = mlk_obj.remark
-            res_data['data']['sex'] = mlk_obj.sex
+            res_data['data']['id'] = str(raw_obj.get('user_id', user_id))
+            res_data['data']['qid'] = raw_obj.get('qid')
+            res_data['data']['name'] = raw_obj.get('nickname')
+            res_data['data']['remark'] = raw_obj.get('remark')
+            res_data['data']['sex'] = raw_obj.get('sex')
         return res_data
 
     @staticmethod
@@ -1451,7 +1480,7 @@ class event_action(object):
         }
         Action = API.send_group_message(
             group_id=group_id,
-            message=new_message,
+            message=[new_message],
         )
         Action.call(bot_hash, control_queue)
 
@@ -1470,7 +1499,7 @@ class event_action(object):
         }
         Action = API.send_private_message(
             user_id=user_id,
-            message=new_message,
+            message=[new_message],
         )
         Action.call(bot_hash, control_queue)
 
@@ -1611,8 +1640,9 @@ class event_action(object):
                 res_data_data_this['message'] = {
                     'text': raw_anno['content'],
                 }
-                if raw_anno.get('image_uri') is not None:
-                    res_data_data_this['message']['image'] = [raw_anno['image_uri']]
+                image_ref = raw_anno.get('image_url') or raw_anno.get('image_uri')
+                if image_ref is not None:
+                    res_data_data_this['message']['image'] = [image_ref]
                 res_data_data_this['notice_id'] = raw_anno['announcement_id']
                 res_data['data'].append(res_data_data_this)
         return res_data
@@ -1838,19 +1868,22 @@ class event_action(object):
             res_data['active'] = True
             raw_notifications = raw_obj['notifications']
             for raw_notification in raw_notifications:
-                if raw_notification['type'] not in ['join_request', 'invited_join_request']:
+                if not isinstance(raw_notification, dict):
                     continue
-                if group_id is not None and raw_notification['group_id'] != group_id:
+                notif_type = raw_notification.get('type')
+                if notif_type not in ['join_request', 'invited_join_request']:
+                    continue
+                notif_group_id = raw_notification.get('group_id')
+                if group_id is not None and str(notif_group_id) != str(group_id):
                     continue
                 res_data_data_this = {}
-                res_data_data_this['request_id'] = \
-                    f"{raw_notification['type']}|{group_id}|True|{raw_notification['notification_seq']}"
-                res_data_data_this['initiator_uin'] = raw_notification['initiator_id']
-                res_data_data_this['group_id'] = raw_notification['group_id']
-                res_data_data_this['actor'] = raw_notification['operator_id']
-                checked = False
-                if raw_notification['state'] != 'pending':
-                    checked = True
+                res_data_data_this['request_id'] = (
+                    f"{notif_type}|{notif_group_id}|True|{raw_notification.get('notification_seq')}"
+                )
+                res_data_data_this['initiator_uin'] = raw_notification.get('initiator_id')
+                res_data_data_this['group_id'] = notif_group_id
+                res_data_data_this['actor'] = raw_notification.get('operator_id')
+                checked = raw_notification.get('state') != 'pending'
                 res_data_data_this['checked'] = checked
                 if 'comment' in raw_notification:
                     res_data_data_this['message'] = raw_notification['comment']
@@ -1937,13 +1970,34 @@ def combine_forward_nodes(msg_list):
         paraType = msg_this.get('type')
         if paraType == 'forward':
             msg_this = msg_this.copy()
-            if 'data' not in msg_this:
-                msg_this['data'] = {}
-            msg_this['data']['message'] = []
+            raw_data = msg_this.get('data')
+            msg_this['data'] = raw_data.copy() if isinstance(raw_data, dict) else {}
+            msg_this['data']['messages'] = list(msg_this['data'].get('messages', []))
             res.append(msg_this)
         elif paraType == 'node':
             if res and res[-1].get('type') == 'forward':
-                res[-1]['data']['message'].append(msg_this)
+                node_data = msg_this.get('data')
+                if isinstance(node_data, dict) and (
+                    'segments' in node_data or 'content' in node_data
+                ):
+                    segments = node_data.get('segments')
+                    if segments is None:
+                        content = node_data.get('content', [])
+                        if isinstance(content, list):
+                            segments = content
+                        elif isinstance(content, str):
+                            segments = [{'type': 'text', 'data': {'text': content}}]
+                        else:
+                            segments = []
+                    raw_uid = node_data.get('user_id', 0)
+                    node_payload = {
+                        'user_id': int(raw_uid) if str(raw_uid).isdigit() else raw_uid,
+                        'sender_name': node_data.get('sender_name') or node_data.get('nickname') or '',
+                        'segments': segments,
+                    }
+                    res[-1]['data']['messages'].append(node_payload)
+                else:
+                    res[-1]['data']['messages'].append(msg_this)
             else:
                 res.append(msg_this)
         else:

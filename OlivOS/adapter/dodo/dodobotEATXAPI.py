@@ -49,9 +49,15 @@ class server(OlivOS.API.Proc_templet):
                 'Content-Type': 'application/json',
                 'User-Agent': 'OlivOS/0.0.1'
             }
-            msg_res = req.request("GET", OlivOS.dodobotEASDK.post_host + ':' + str(
-                OlivOS.dodobotEASDK.post_port) + '/GetAccounts', headers=headers, data='',
-                timeout=OlivOS.webTool.OlivOS_http_timeout)
+            msg_res = OlivOS.webTool.pooled_request(
+                "GET",
+                OlivOS.dodobotEASDK.post_host + ':' + str(
+                    OlivOS.dodobotEASDK.post_port) + '/GetAccounts',
+                req_module=req,
+                headers=headers,
+                data='',
+                timeout=OlivOS.webTool.OlivOS_http_timeout
+            )
             try:
                 msg_res_obj = json.loads(msg_res.text)
                 if 'Code' in msg_res_obj:
@@ -81,35 +87,44 @@ class server(OlivOS.API.Proc_templet):
         asyncio.run(self.run_websockets_tx_connect())
 
     async def run_websockets_tx_connect(self):
+        backoff = 1.0
         while True:
             try:
                 async with websockets.connect(OlivOS.dodobotEASDK.websocket_host + ':' + str(
                         OlivOS.dodobotEASDK.websocket_port)) as websocket:
+                    backoff = 1.0
                     while True:
-                        if self.Proc_info.rx_queue.empty():
-                            time.sleep(self.Proc_info.scan_interval)
-                        else:
-                            try:
-                                rx_packet_data = self.Proc_info.rx_queue.get(block=False)
-                                if rx_packet_data.pkg_type == 'send':
-                                    rx_packet_data_data = rx_packet_data.data
-                                    if not self.isAccountEnabled(rx_packet_data_data['Account']['Uid']):
-                                        continue
-                                    if (
-                                        rx_packet_data_data['Account']['Uid']
-                                        in self.Proc_data['platform_bot_info_dict']
-                                    ):
-                                        rx_packet_data_data['Account']['Token'] = (
-                                            self.Proc_data['platform_bot_info_dict'][
-                                                rx_packet_data_data['Account']['Uid']
-                                            ]
-                                            .access_token
-                                        )
-                                    await websocket.send(json.dumps(rx_packet_data_data))
-                            except Exception:
-                                continue
+                        try:
+                            rx_packet_data = await asyncio.to_thread(
+                                self.Proc_info.rx_queue.get,
+                                timeout=0.5
+                            )
+                        except Exception:
+                            await asyncio.sleep(0)
+                            continue
+                        try:
+                            if rx_packet_data is not None and rx_packet_data.pkg_type == 'send':
+                                rx_packet_data_data = rx_packet_data.data
+                                if not self.isAccountEnabled(rx_packet_data_data['Account']['Uid']):
+                                    continue
+                                if (
+                                    rx_packet_data_data['Account']['Uid']
+                                    in self.Proc_data['platform_bot_info_dict']
+                                ):
+                                    rx_packet_data_data['Account']['Token'] = (
+                                        self.Proc_data['platform_bot_info_dict'][
+                                            rx_packet_data_data['Account']['Uid']
+                                        ]
+                                        .access_token
+                                    )
+                                await websocket.send(json.dumps(rx_packet_data_data))
+                        except Exception:
+                            continue
+            except asyncio.CancelledError:
+                raise
             except Exception:
-                time.sleep(self.Proc_info.scan_interval)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2.0, 30.0)
                 continue
 
     def isAccountEnabled(self, account_id=None):

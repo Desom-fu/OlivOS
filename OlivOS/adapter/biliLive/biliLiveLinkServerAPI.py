@@ -18,12 +18,18 @@ import OlivOS
 
 import asyncio
 import multiprocessing
+import queue
+import threading
 from aiohttp.client import ClientSession
 from aiohttp import cookiejar
 import qrcode
 import time
 import os
 import traceback
+
+DANMAKU_MAX_RETRIES = 3
+DANMAKU_CHUNK_LEN = 20
+DANMAKU_MIN_INTERVAL = 1.0
 
 
 class server(OlivOS.API.Proc_templet):
@@ -44,6 +50,20 @@ class server(OlivOS.API.Proc_templet):
         self.Proc_data['bot_info_dict'] = bot_info_dict
         self.Proc_data['platform_bot_info_dict'] = None
         self._active_links = multiprocessing.Value('i', 0)
+        self._stop_event = threading.Event()
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state['_stop_event'] = None
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._stop_event = threading.Event()
+
+    def on_terminate(self):
+        if self._stop_event is not None:
+            self._stop_event.set()
 
     @property
     def active_links(self):
@@ -56,12 +76,56 @@ class server(OlivOS.API.Proc_templet):
 
     def run(self):
         self.log(2, OlivOS.L10NAPI.t('OlivOS {0} link server [{1}] is running', 'biliLive', self.Proc_name))
-        while True:
+        while not self._stop_event.is_set():
             try:
                 asyncio.run(start(int(self.Proc_data['bot_info_dict'].post_info.access_token), self))
             except Exception:
                 self.log(2, OlivOS.L10NAPI.t('OlivOS {0} link server [{1}] link lost', 'biliLive', self.Proc_name))
-            time.sleep(5)
+            if self._stop_event.wait(5):
+                break
+
+
+async def send_danmaku_chunks(
+    session,
+    room: int,
+    base_data: dict,
+    token: str,
+    stop_event=None,
+    min_interval: float = DANMAKU_MIN_INTERVAL,
+    max_retries: int = DANMAKU_MAX_RETRIES,
+):
+    """按 20 字切片顺序发送弹幕，带有限重试与强制发送间隔限速。"""
+    raw_msg = str(base_data.get('msg', ''))
+    if not raw_msg:
+        return 0
+    chunks = [raw_msg[i:i + DANMAKU_CHUNK_LEN] for i in range(0, len(raw_msg), DANMAKU_CHUNK_LEN)]
+    sent_count = 0
+    interval = max(float(min_interval), 1.0)
+    for chunk in chunks:
+        if stop_event is not None and stop_event.is_set():
+            break
+        payload = dict(base_data)
+        payload['roomid'] = room
+        payload['msg'] = chunk
+        for attempt in range(max_retries):
+            if stop_event is not None and stop_event.is_set():
+                return sent_count
+            try:
+                await OlivOS.biliLiveSDK.aiohttpPost(
+                    session,
+                    OlivOS.biliLiveSDK.SEND_URL,
+                    rnd=int(time.time()),
+                    csrf=token,
+                    csrf_token=token,
+                    **payload
+                )
+                sent_count += 1
+                break
+            except Exception:
+                if attempt + 1 < max_retries:
+                    await asyncio.sleep(interval)
+        await asyncio.sleep(interval)
+    return sent_count
 
 
 async def start(room: int, Proc: server):
@@ -72,7 +136,7 @@ async def start(room: int, Proc: server):
             conf_dir_path = './conf/biliLive/' + Proc.Proc_data['bot_info_dict'].hash
             cookie_new = {}
             # cookie_new = OlivOS.biliLiveSDK.load_cookies(conf_dir_path + '/cookies.json')
-            while isLoop:
+            while isLoop and not Proc._stop_event.is_set():
                 try:
                     if 'bili_jct' in cookie_new and 'DedeUserID' in cookie_new:
                         session.cookie_jar.update_cookies(cookies=cookie_new)
@@ -99,7 +163,7 @@ async def start(room: int, Proc: server):
                             os.path.abspath(conf_dir_path + '/qrcode.png'),
                             Proc.Proc_info.control_queue
                         )
-                        while True:
+                        while not Proc._stop_event.is_set():
                             await asyncio.sleep(5)
                             if time.time() > outdated:
                                 Proc.log(2, OlivOS.L10NAPI.t(
@@ -136,50 +200,32 @@ async def start(room: int, Proc: server):
         await bot.init_room()
         bot.start()
         Proc.log(2, OlivOS.L10NAPI.t('OlivOS {0} link server [{1}] link start', 'biliLive', Proc.Proc_name))
-        while True:
-            if Proc.Proc_info.rx_queue.empty():
-                await asyncio.sleep(0.01)
-            else:
+        stop_event = getattr(Proc, '_stop_event', None)
+        try:
+            while stop_event is None or not stop_event.is_set():
                 try:
-                    rx_packet_data = Proc.Proc_info.rx_queue.get(block=False)
+                    rx_packet_data = await asyncio.to_thread(Proc.Proc_info.rx_queue.get, timeout=0.5)
+                except queue.Empty:
+                    continue
                 except Exception:
                     rx_packet_data = None
-                if rx_packet_data is not None:
-                    if 'data' in rx_packet_data.key and 'action' in rx_packet_data.key['data']:
-                        if 'send' == rx_packet_data.key['data']['action']:
-                            if 'data' in rx_packet_data.key['data']:
-                                # Proc.Proc_data['extend_data']['ws_obj'].send(rx_packet_data.key['data']['data'])
-                                if type(rx_packet_data.key['data']['data']) is dict:
-                                    tmp_data = rx_packet_data.key['data']['data']
-                                    tmp_data['roomid'] = room
-                                    token = OlivOS.biliLiveSDK.get_cookies(cookie, 'bili_jct')
-                                    if 'msg' in tmp_data:
-                                        tmp_msg = tmp_data['msg']
-                                        flag_msg_loop = True
-                                        flag_continue = False
-                                        while flag_msg_loop or not flag_continue:
-                                            if not flag_continue:
-                                                if len(tmp_msg) > 20:
-                                                    flag_msg_loop = True
-                                                    tmp_data['msg'] = tmp_msg[:20]
-                                                    tmp_msg = tmp_msg[20:]
-                                                else:
-                                                    flag_msg_loop = False
-                                                    tmp_data['msg'] = tmp_msg
-                                            flag_continue = False
-                                            try:
-                                                await OlivOS.biliLiveSDK.aiohttpPost(session,
-                                                                                     OlivOS.biliLiveSDK.SEND_URL,
-                                                                                     rnd=time.time(),
-                                                                                     csrf=token,
-                                                                                     csrf_token=token,
-                                                                                     **tmp_data
-                                                                                     )
-                                            except Exception:
-                                                flag_continue = True
-                                            if flag_msg_loop:
-                                                await asyncio.sleep(1)
-        bot.close()
+                if rx_packet_data is None or not isinstance(getattr(rx_packet_data, 'key', None), dict):
+                    continue
+                ctrl_data = rx_packet_data.key.get('data')
+                if not isinstance(ctrl_data, dict) or ctrl_data.get('action') != 'send':
+                    continue
+                raw_data = ctrl_data.get('data')
+                if isinstance(raw_data, dict) and 'msg' in raw_data:
+                    token = OlivOS.biliLiveSDK.get_cookies(cookie, 'bili_jct')
+                    await send_danmaku_chunks(
+                        session=session,
+                        room=room,
+                        base_data=raw_data,
+                        token=token,
+                        stop_event=stop_event,
+                    )
+        finally:
+            bot.close()
 
 
 def releaseDir(dir_path):

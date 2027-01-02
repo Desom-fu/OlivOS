@@ -181,12 +181,15 @@ class api_templet(object):
 
             msg_res = None
             if req_type == 'POST':
-                msg_res = req.request(
-                    "POST", send_url, headers=headers, data=payload,
+                msg_res = OlivOS.webTool.pooled_request(
+                    "POST", send_url, req_module=req, headers=headers, data=payload,
                     timeout=OlivOS.webTool.OlivOS_http_timeout
                 )
             elif req_type == 'GET':
-                msg_res = req.request("GET", send_url, headers=headers, timeout=OlivOS.webTool.OlivOS_http_timeout)
+                msg_res = OlivOS.webTool.pooled_request(
+                    "GET", send_url, req_module=req, headers=headers,
+                    timeout=OlivOS.webTool.OlivOS_http_timeout
+                )
 
             self.res = msg_res.text
             return msg_res.text
@@ -289,8 +292,10 @@ class API(object):
             def __init__(self):
                 self.file = None
 
-        def do_api(self, req_type='POST', file_type: str = ['.png', 'image/png']):
+        def do_api(self, req_type='POST', file_type=None):
             try:
+                if file_type is None:
+                    file_type = ('.png', 'image/png')
                 tmp_payload_dict = {'file': (str(uuid.uuid4()) + file_type[0], self.data.file, file_type[1])}
                 payload = MultipartEncoder(
                     fields=tmp_payload_dict
@@ -301,16 +306,15 @@ class API(object):
                 send_url = send_url_temp.format(**tmp_sdkAPIRouteTemp)
                 headers = {
                     'Content-Type': payload.content_type,
-                    'Content-Length': str(len(self.data.file)),
                     'User-Agent': OlivOS.infoAPI.OlivOS_Header_UA,
                     'Authorization': 'Bot %s' % self.bot_info.access_token
                 }
 
                 msg_res = None
                 if req_type == 'POST':
-                    msg_res = req.request(
-                        "POST", send_url, headers=headers, data=payload,
-                        timeout=OlivOS.webTool.OlivOS_http_timeout
+                    msg_res = OlivOS.webTool.pooled_request(
+                        "POST", send_url, req_module=req, headers=headers, data=payload,
+                        timeout=OlivOS.webTool.OlivOS_http_timeout_transfer
                     )
 
                 self.res = msg_res.text
@@ -1099,14 +1103,15 @@ class event_action(object):
                     res_data += message_this.data['text']
                     msg_type_last = 'text'
                 elif type(message_this) is OlivOS.messageAPI.PARA.image:
-                    if msg_type_last == 'text':
-                        if len(res_data) > 0:
-                            this_msg.data.type = 9
-                            this_msg.data.content = res_data
-                            this_msg.do_api()
-                        image_path = event_action.setResourceUploadFast(
-                            target_event, message_this.data['file'], 'images'
-                        )
+                    if len(res_data) > 0:
+                        this_msg.data.type = 9
+                        this_msg.data.content = res_data
+                        this_msg.do_api()
+                        res_data = ''
+                    image_path = event_action.setResourceUploadFast(
+                        target_event, message_this.data['file'], 'images'
+                    )
+                    if image_path:
                         this_msg.data.type = 2
                         this_msg.data.content = image_path
                         this_msg.do_api()
@@ -1281,8 +1286,8 @@ class event_action(object):
                         'User-Agent': OlivOS.infoAPI.OlivOS_Header_UA
                     }
                     msg_res = None
-                    msg_res = req.request(
-                        "GET", send_url, headers=headers,
+                    msg_res = OlivOS.webTool.pooled_request(
+                        "GET", send_url, req_module=req, headers=headers,
                         timeout=OlivOS.webTool.OlivOS_http_timeout_transfer
                     )
                     pic_file = msg_res.content

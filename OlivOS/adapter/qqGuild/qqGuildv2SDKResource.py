@@ -509,7 +509,7 @@ class event_action_common(object):
             flag_put_ok = False
             try:
                 # 预签名 URL 已含鉴权，不能附加额外头部，避免破坏签名校验。
-                put_res = _common.req.request(
+                put_res = _common._http_request(
                     'PUT',
                     upload_part['presigned_url'],
                     data=part_data,

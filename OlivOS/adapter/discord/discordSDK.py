@@ -252,17 +252,19 @@ class api_templet(object):
 
             msg_res = None
             if req_type == 'POST':
-                msg_res = req.request(
+                msg_res = OlivOS.webTool.pooled_request(
                     "POST",
                     send_url,
+                    req_module=req,
                     headers=headers,
                     data=payload,
                     proxies=OlivOS.webTool.get_system_proxy(), timeout=OlivOS.webTool.OlivOS_http_timeout
                 )
             elif req_type == 'GET':
-                msg_res = req.request(
+                msg_res = OlivOS.webTool.pooled_request(
                     "GET",
                     send_url,
+                    req_module=req,
                     headers=headers,
                     proxies=OlivOS.webTool.get_system_proxy(), timeout=OlivOS.webTool.OlivOS_http_timeout
                 )
@@ -334,24 +336,25 @@ class API(object):
                 }
 
                 if len(self.imagedata) > 0:
-                    payload = {
-                        # 'payload_json': (None, payload, 'application/json')
+                    form_fields = {
+                        'payload_json': (None, payload, 'application/json')
                     }
-                    count = 0
-                    for i in self.imagedata:
-                        payload['file[%d]' % count] = ('image_%d.png' % count, i, 'image/png')
-                    count += 1
-                    payload, payload_content_type = encode_multipart_formdata(fields=payload, boundary='boundary')
+                    for count, img_bytes in enumerate(self.imagedata):
+                        form_fields['files[%d]' % count] = ('image_%d.png' % count, img_bytes, 'image/png')
+                    payload, payload_content_type = encode_multipart_formdata(fields=form_fields)
                     headers['Content-Type'] = payload_content_type
 
                 msg_res = None
                 if req_type == 'POST':
-                    msg_res = req.request("POST", send_url, headers=headers, data=payload,
-                                          proxies=OlivOS.webTool.get_system_proxy(),
-                                          timeout=OlivOS.webTool.OlivOS_http_timeout)
+                    msg_res = OlivOS.webTool.pooled_request(
+                        "POST", send_url, req_module=req, headers=headers, data=payload,
+                        proxies=OlivOS.webTool.get_system_proxy(),
+                        timeout=OlivOS.webTool.OlivOS_http_timeout_transfer
+                    )
                 elif req_type == 'GET':
-                    msg_res = req.request(
-                        "GET", send_url, headers=headers, proxies=OlivOS.webTool.get_system_proxy(),
+                    msg_res = OlivOS.webTool.pooled_request(
+                        "GET", send_url, req_module=req, headers=headers,
+                        proxies=OlivOS.webTool.get_system_proxy(),
                         timeout=OlivOS.webTool.OlivOS_http_timeout
                     )
 
@@ -430,8 +433,8 @@ def get_Event_from_SDK(target_event):
     )
     if plugin_event_bot_hash not in sdkSubSelfInfo:
         tmp_bot_info = bot_info_T(
-            target_event.sdk_event.base_info['self_id'],
-            target_event.sdk_event.base_info['token']
+            id=target_event.sdk_event.base_info['self_id'],
+            access_token=target_event.sdk_event.base_info['token']
         )
         api_msg_obj = API.getMe(tmp_bot_info)
         try:
@@ -506,17 +509,20 @@ def get_Event_from_SDK(target_event):
             target_event.data.extend['host_group_id'] = str(target_event.data.host_id)
             target_event.data.extend['flag_from_direct'] = False
             target_event.data.extend['reply_msg_id'] = target_event.sdk_event.payload.data.d['id']
-            if 'member' in target_event.sdk_event.payload.data.d:
-                if 'roles' in target_event.sdk_event.payload.data.d['member']:
-                    tmp_role_now = target_event.sdk_event.payload.data.d['member']['roles']
-                    if '4' in tmp_role_now:
-                        target_event.data.sender['role'] = 'owner'
-                    elif '5' in tmp_role_now:
-                        target_event.data.sender['role'] = 'sub_admin'
-                    elif '2' in tmp_role_now:
-                        target_event.data.sender['role'] = 'admin'
-                    elif '1' in tmp_role_now:
-                        target_event.data.sender['role'] = 'member'
+            member_obj = target_event.sdk_event.payload.data.d.get('member')
+            if isinstance(member_obj, dict):
+                perm_raw = member_obj.get('permissions')
+                if perm_raw is not None:
+                    try:
+                        perm_bits = int(perm_raw)
+                        # Discord 权限位: 0x8=ADMINISTRATOR, 0x20=MANAGE_GUILD
+                        if perm_bits & (0x8 | 0x20):
+                            target_event.data.sender['role'] = 'admin'
+                    except (TypeError, ValueError):
+                        pass
+                owner_id = target_event.sdk_event.payload.data.d.get('owner_id')
+                if owner_id is not None and str(owner_id) == str(target_event.data.sender['id']):
+                    target_event.data.sender['role'] = 'owner'
             if plugin_event_bot_hash in sdkSubSelfInfo:
                 target_event.data.extend['sub_self_id'] = str(sdkSubSelfInfo[plugin_event_bot_hash])
             if target_event.data.sender['id'] == target_event.base_info['self_id']:
@@ -576,7 +582,9 @@ def get_Event_from_SDK(target_event):
             target_event.data.sender['sex'] = 'unknown'
             target_event.data.sender['age'] = 0
             target_event.data.extend['group_id'] = str(target_event.sdk_event.payload.data.d['channel_id'])
-            target_event.data.extend['host_group_id'] = str(target_event.sdk_event.payload.data.d['guild_id'])
+            target_event.data.extend['host_group_id'] = str(
+                target_event.sdk_event.payload.data.d.get('guild_id') or ''
+            )
             target_event.data.extend['flag_from_direct'] = True
             target_event.data.extend['reply_msg_id'] = target_event.sdk_event.payload.data.d['id']
             if plugin_event_bot_hash in sdkSubSelfInfo:
@@ -626,10 +634,12 @@ class event_action(object):
                                 'User-Agent': OlivOS.infoAPI.OlivOS_Header_UA
                             }
                             msg_res = None
-                            msg_res = req.request(
+                            msg_res = OlivOS.webTool.pooled_request(
                                 "GET", send_url,
+                                req_module=req,
                                 headers=headers,
-                                proxies=OlivOS.webTool.get_system_proxy(), timeout=OlivOS.webTool.OlivOS_http_timeout
+                                proxies=OlivOS.webTool.get_system_proxy(),
+                                timeout=OlivOS.webTool.OlivOS_http_timeout_transfer
                             )
                             pic_file = msg_res.content
                         else:

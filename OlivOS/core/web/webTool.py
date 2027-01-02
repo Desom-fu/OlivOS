@@ -14,9 +14,15 @@ _  / / /_  /  __  / __ | / /_  / / /____ \
 @Desc      :   None
 '''
 
+import hmac
+import queue
+import random
+import threading
 import urllib
 from urllib.parse import quote, unquote, urlparse, urlunparse
 import platform
+import requests
+from requests.adapters import HTTPAdapter
 if platform.system() == 'Windows':
     import winreg
 
@@ -28,6 +34,129 @@ if platform.system() == 'Windows':
 OlivOS_http_timeout = (5.0, 20.0)
 # 上传/下载等涉及较大响应体的请求,给更宽的读超时
 OlivOS_http_timeout_transfer = (5.0, 60.0)
+
+_DEFAULT_REQ_REQUEST = requests.request
+_HTTP_SESSION_LOCK = threading.Lock()
+_HTTP_SESSION = None
+
+
+def get_http_session():
+    """返回线程安全的进程共享 requests.Session 连接池（keep-alive 复用连接）。"""
+    global _HTTP_SESSION
+    if _HTTP_SESSION is None:
+        with _HTTP_SESSION_LOCK:
+            if _HTTP_SESSION is None:
+                session = requests.Session()
+                adapter = HTTPAdapter(pool_connections=32, pool_maxsize=64)
+                session.mount('http://', adapter)
+                session.mount('https://', adapter)
+                _HTTP_SESSION = session
+    return _HTTP_SESSION
+
+
+def pooled_request(method, url, *, req_module=None, **kwargs):
+    """通过共享 Session 连接池发起 HTTP 请求；若调用方模块已 monkeypatch req.request 则尊重补丁。"""
+    if req_module is not None:
+        mod_request = getattr(req_module, 'request', None)
+        if mod_request is not None and mod_request is not _DEFAULT_REQ_REQUEST:
+            return mod_request(method, url, **kwargs)
+    return get_http_session().request(method, url, **kwargs)
+
+
+def mask_token(token):
+    """用于日志输出的 Token 脱敏，避免明文凭据落盘。"""
+    if token is None:
+        return '<none>'
+    text = str(token)
+    if not text:
+        return '<empty>'
+    if len(text) <= 4:
+        return '***'
+    return '%s***%s' % (text[:2], text[-2:])
+
+
+def compute_backoff_delay(attempt, base=1.0, cap=30.0, jitter_ratio=0.2):
+    """指数退避 + 抖动计算，避免断连后形成零间隔重连风暴。"""
+    step = max(0, int(attempt))
+    delay = min(float(base) * (2 ** min(step, 10)), float(cap))
+    jitter = delay * float(jitter_ratio) * random.random()
+    return min(delay + jitter, float(cap))
+
+
+class WSLinkRouterMixin(object):
+    """为基于 websocket-client 的适配器提供优雅停止、指数退避与无 TOCTOU 的出站路由。"""
+
+    def _init_ws_lifecycle(self):
+        self._stop_event = threading.Event()
+        self._reconnect_attempt = 0
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state['_stop_event'] = None
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._stop_event = threading.Event()
+
+    def _reset_reconnect_backoff(self):
+        self._reconnect_attempt = 0
+
+    def _wait_reconnect_backoff(self, base=1.0, cap=30.0):
+        delay = compute_backoff_delay(self._reconnect_attempt, base=base, cap=cap)
+        self._reconnect_attempt += 1
+        return self._stop_event.wait(delay)
+
+    def on_terminate(self):
+        if getattr(self, '_stop_event', None) is not None:
+            self._stop_event.set()
+        extend = self.Proc_data.get('extend_data') if isinstance(getattr(self, 'Proc_data', None), dict) else None
+        if isinstance(extend, dict):
+            ws_obj = extend.get('ws_obj')
+            extend['ws_obj'] = None
+            if ws_obj is not None:
+                try:
+                    ws_obj.close()
+                except Exception:
+                    pass
+
+    def _start_daemon_router(self):
+        router_thread = threading.Thread(
+            target=self.message_router,
+            args=(),
+            daemon=True
+        )
+        router_thread.start()
+        return router_thread
+
+    def _run_ws_message_router(self, timeout=0.5):
+        stop_event = getattr(self, '_stop_event', None)
+        while stop_event is None or not stop_event.is_set():
+            rx_queue = getattr(self.Proc_info, 'rx_queue', None)
+            if rx_queue is None:
+                if stop_event is not None and stop_event.wait(timeout):
+                    break
+                continue
+            try:
+                rx_packet_data = rx_queue.get(timeout=timeout)
+            except queue.Empty:
+                continue
+            except Exception:
+                continue
+            if rx_packet_data is None or not isinstance(getattr(rx_packet_data, 'key', None), dict):
+                continue
+            ctrl_data = rx_packet_data.key.get('data')
+            if not isinstance(ctrl_data, dict) or ctrl_data.get('action') != 'send':
+                continue
+            if 'data' not in ctrl_data:
+                continue
+            ws_obj = self.Proc_data.get('extend_data', {}).get('ws_obj')
+            if ws_obj is None:
+                continue
+            try:
+                ws_obj.send(ctrl_data['data'])
+            except Exception:
+                continue
 
 
 def _normalize_proxy_url(proxy_url, scheme):
@@ -151,7 +280,7 @@ def _header_value(headers, name):
 
 
 def access_token_matches(expected, headers=None, url=''):
-    """校验请求头或 query 中的 TOKEN，兼容 Bearer、原文和百分号编码。"""
+    """校验请求头或 query 中的 TOKEN，兼容 Bearer、原文和百分号编码（恒定时间比对）。"""
     expected = normalize_access_token(expected)
     if not expected:
         return True
@@ -170,7 +299,11 @@ def access_token_matches(expected, headers=None, url=''):
         value = unquote(item)
         if value != item:
             decoded.append(value)
-    return expected in provided + decoded
+    matched = False
+    for candidate in provided + decoded:
+        if hmac.compare_digest(expected, str(candidate)):
+            matched = True
+    return matched
 
 
 def get_system_proxy_tuple(proxy_type='http'):

@@ -16,7 +16,9 @@ _  / / /_  /  __  / __ | / /_  / / /____ \
 
 import json
 import copy
+import queue
 import re
+import threading
 import requests as req
 from urllib import parse
 import os
@@ -25,6 +27,9 @@ import uuid
 import traceback
 
 import OlivOS
+
+gResEvents = {}
+_gResLock = threading.Lock()
 
 paraMsgMap = [
     'shamrock_default',
@@ -133,17 +138,22 @@ def get_send_result(api_obj):
 
 def sendControlEventSend(action, data, control_queue):
     if control_queue is not None:
-        control_queue.put(
-            OlivOS.API.Control.packet(
-                action,
-                data
-            ),
-            block=False
-        )
+        try:
+            control_queue.put(
+                OlivOS.API.Control.packet(
+                    action,
+                    data
+                ),
+                block=False
+            )
+            return True
+        except queue.Full:
+            return False
+    return False
 
 
 def send_ws_event(type, hash, data, control_queue):
-    sendControlEventSend(
+    return sendControlEventSend(
         'send',
         {
             'target': {
@@ -197,8 +207,9 @@ class send_onebot_post_json_T(object):
                     'Content-Type': 'application/json'
                 }
                 headers.update(OlivOS.webTool.access_token_headers(self.bot_info.access_token))
-                msg_res = req.request(
-                    "POST", send_url, headers=headers, data=json_str_tmp.encode('utf-8'),
+                msg_res = OlivOS.webTool.pooled_request(
+                    "POST", send_url, req_module=req, headers=headers,
+                    data=json_str_tmp.encode('utf-8'),
                     timeout=OlivOS.webTool.OlivOS_http_timeout
                 )
 
@@ -236,36 +247,32 @@ class api_templet(object):
                 self.res = self.Result(tmp_raw.text)
             except Exception:
                 self.res = None
-        elif server_type == "websocket":
+        elif server_type in ("websocket", "websocket_host"):
+            if control_queue is None:
+                self.res = None
+                return self.res
+            ws_target_type = "onebotV11_link" if server_type == "websocket" else "onebotV11_host"
             try:
                 bot_hash = self.bot_info.hash
                 data = self.do_dump()
                 waitForResReady(self.echo)
-                self.res = send_ws_event(
-                    type="onebotV11_link",
+                sent = send_ws_event(
+                    type=ws_target_type,
                     hash=bot_hash,
                     data=data,
                     control_queue=control_queue
                 )
+                if sent is False:
+                    self.res = None
+                    return self.res
                 tmp_raw = waitForRes(self.echo)
-                self.res = self.Result(tmp_raw)
+                self.res = self.Result(tmp_raw) if tmp_raw is not None else None
             except Exception:
                 self.res = None
-        elif server_type == "websocket_host":
-            try:
-                bot_hash = self.bot_info.hash
-                data = self.do_dump()
-                waitForResReady(self.echo)
-                send_ws_event(
-                    type='onebotV11_host',
-                    hash=bot_hash,
-                    data=data,
-                    control_queue=control_queue
-                )
-                tmp_raw = waitForRes(self.echo)
-                self.res = self.Result(tmp_raw)
-            except Exception:
-                self.res = None
+            finally:
+                with _gResLock:
+                    gResReg.pop(self.echo, None)
+                    gResEvents.pop(self.echo, None)
         return self.res
 
     def do_dump(self):
@@ -323,7 +330,10 @@ class api_templet(object):
                     self.bot_info.debug_logger.log(0, OlivOS.L10NAPI.t('{0}: GET request', self.node_ext))
             headers = {}
             headers.update(OlivOS.webTool.access_token_headers(self.bot_info.access_token))
-            msg_res = req.request("GET", send_url, headers=headers, timeout=OlivOS.webTool.OlivOS_http_timeout)
+            msg_res = OlivOS.webTool.pooled_request(
+                "GET", send_url, req_module=req, headers=headers,
+                timeout=OlivOS.webTool.OlivOS_http_timeout
+            )
             if self.bot_info.debug_mode:
                 if self.bot_info.debug_logger is not None:
                     self.bot_info.debug_logger.log(
@@ -342,15 +352,17 @@ class event(object):
         self.json = self.event_load(raw)
         self.platform = {'sdk': 'onebot', 'platform': 'qq', 'model': 'default'}
         self.active = False
-        if self.json is not None:
+        if isinstance(self.json, dict):
             self.active = True
         self.base_info = {}
         if self.active:
             if 'retcode' not in self.json:
                 # 以retcode字段区分事件上报/API响应
-                self.base_info['time'] = self.json['time']
-                self.base_info['self_id'] = self.json['self_id']
-                self.base_info['post_type'] = self.json['post_type']
+                self.base_info['time'] = self.json.get('time', int(time.time()))
+                self.base_info['self_id'] = self.json.get('self_id')
+                self.base_info['post_type'] = self.json.get('post_type')
+                if self.base_info['post_type'] is None and extras is None:
+                    self.active = False
             if extras is not None:
                 # 兼容新的websocket驱动器(onebotV11HostServer/onebotV11LinkServer)
                 if 'id' in extras:
@@ -368,6 +380,14 @@ class event(object):
         return res
 
 
+def _escape_cq_text(text):
+    return str(text).replace('&', '&amp;').replace('[', '&#91;').replace(']', '&#93;')
+
+
+def _escape_cq_param(value):
+    return _escape_cq_text(value).replace(',', '&#44;')
+
+
 def format_cq_code_msg(msg):
     res = msg
     if type(msg) is str:
@@ -380,13 +400,13 @@ def format_cq_code_msg(msg):
                     and 'data' in msg_this \
                     and type(msg_this['data']) is dict:
                 if msg_this['type'] == 'text':
-                    if 'text' in msg_this['data']:
-                        res += msg_this['data']['text']
+                    if 'text' in msg_this['data'] and msg_this['data']['text'] is not None:
+                        res += _escape_cq_text(msg_this['data']['text'])
                 elif msg_this['type'] == 'at':
                     if 'qq' in msg_this['data']:
-                        cq_params = [f"qq={msg_this['data']['qq']}"]
+                        cq_params = [f"qq={_escape_cq_param(msg_this['data']['qq'])}"]
                         if 'name' in msg_this['data'] and msg_this['data']['name']:
-                            cq_params.append(f"name={msg_this['data']['name']}")
+                            cq_params.append(f"name={_escape_cq_param(msg_this['data']['name'])}")
                         res += f"[CQ:at,{','.join(cq_params)}]"
                 else:
                     res += (
@@ -1393,7 +1413,24 @@ class event_action(object):
                 res_data['data']['times']['join_time'] = init_api_do_mapping_for_dict(raw_obj, ['join_time'], int)
                 res_data['data']['times']['last_sent_time'] = 0
                 res_data['data']['times']['shut_up_timestamp'] = 0
-                res_data['data']['role'] = 'admin'
+                raw_role = raw_obj.get('role')
+                mapped_role = 'member'
+                if isinstance(raw_role, str) and raw_role in ('owner', 'admin', 'member'):
+                    mapped_role = raw_role
+                else:
+                    roles = raw_obj.get('roles')
+                    if isinstance(roles, list):
+                        role_ids = set()
+                        for role_item in roles:
+                            if isinstance(role_item, dict):
+                                role_ids.add(str(role_item.get('role_id', '')))
+                            else:
+                                role_ids.add(str(role_item))
+                        if '4' in role_ids:
+                            mapped_role = 'owner'
+                        elif '2' in role_ids or '5' in role_ids:
+                            mapped_role = 'admin'
+                res_data['data']['role'] = mapped_role
                 res_data['data']['card'] = init_api_do_mapping_for_dict(raw_obj, ['nickname'], str)
                 res_data['data']['title'] = ''
         return res_data
@@ -1629,7 +1666,7 @@ class event_action(object):
         raw_obj = None
         model = target_event.bot_info.platform['model']
         if model not in llonebotModelMap and model not in napcatModelMap and model not in lagrangeModelMap:
-            return
+            return res_data
         control_queue = target_event.plugin_info['control_queue']
         this_msg = api.get_essence_msg_list(get_SDK_bot_info_from_Event(target_event))
         this_msg.data.group_id = int(group_id)
@@ -1665,10 +1702,10 @@ class event_action(object):
 
     def get_group_ignore_add_request(target_event, group_id=None):
         """获取已过滤的加群通知（仅 NapCat）"""
+        res_data = OlivOS.contentAPI.api_result_data_template.get_group_ignore_add_request()
         model = target_event.bot_info.platform['model']
         if model not in napcatModelMap:
-            return
-        res_data = OlivOS.contentAPI.api_result_data_template.get_group_ignore_add_request()
+            return res_data
         raw_obj = None
         control_queue = target_event.plugin_info['control_queue']
         this_msg = api.get_group_ignore_add_request(get_SDK_bot_info_from_Event(target_event))
@@ -1691,14 +1728,15 @@ class event_action(object):
                     item['actor'] = init_api_do_mapping_for_dict(raw_obj_this, ['actor'], int)
                     item['requester_nick'] = init_api_do_mapping_for_dict(raw_obj_this, ['requester_nick'], str)
                     item['message'] = init_api_do_mapping_for_dict(raw_obj_this, ['message'], str)
+                    res_data['data'].append(item)
         return res_data
 
     def get_doubt_friends_add_request(target_event, count=50):
         """获取被过滤的好友请求（仅 LLOneBot 和 NapCat）"""
+        res_data = OlivOS.contentAPI.api_result_data_template.get_doubt_friends_add_request()
         model = target_event.bot_info.platform['model']
         if model not in llonebotModelMap and model not in napcatModelMap:
-            return
-        res_data = OlivOS.contentAPI.api_result_data_template.get_doubt_friends_add_request()
+            return res_data
         raw_obj = None
         control_queue = target_event.plugin_info['control_queue']
         this_msg = api.get_doubt_friends_add_request(get_SDK_bot_info_from_Event(target_event))
@@ -1728,10 +1766,10 @@ class event_action(object):
 
     def get_group_system_msg(target_event, count=50):
         """获取群系统消息（仅 LLOneBot 和 NapCat，LLOneBot 的已过滤在这里看）"""
+        res_data = OlivOS.contentAPI.api_result_data_template.get_group_system_msg()
         model = target_event.bot_info.platform['model']
         if model not in llonebotModelMap and model not in napcatModelMap:
-            return
-        res_data = OlivOS.contentAPI.api_result_data_template.get_group_system_msg()
+            return res_data
         raw_obj = None
         control_queue = target_event.plugin_info['control_queue']
         this_msg = api.get_group_system_msg(get_SDK_bot_info_from_Event(target_event))
@@ -2416,9 +2454,14 @@ class api(object):
 
         def yes(self):
             if type(self.res) is req.models.Response and self.res.status_code == 200:
-                json_obj = json.loads(self.res.text)
-                yes_tmp = json_obj['data']['yes']
-                return yes_tmp
+                try:
+                    json_obj = json.loads(self.res.text)
+                    data = json_obj.get('data') if isinstance(json_obj, dict) else None
+                    if isinstance(data, dict):
+                        return data.get('yes')
+                except (ValueError, TypeError, KeyError):
+                    return None
+            return None
 
     class can_send_record(api_templet):
         def __init__(self, bot_info=None):
@@ -2434,9 +2477,14 @@ class api(object):
 
         def yes(self):
             if type(self.res) is req.models.Response and self.res.status_code == 200:
-                json_obj = json.loads(self.res.text)
-                yes_tmp = json_obj['data']['yes']
-                return yes_tmp
+                try:
+                    json_obj = json.loads(self.res.text)
+                    data = json_obj.get('data') if isinstance(json_obj, dict) else None
+                    if isinstance(data, dict):
+                        return data.get('yes')
+                except (ValueError, TypeError, KeyError):
+                    return None
+            return None
 
     class get_status(api_templet):
         def __init__(self, bot_info=None):
@@ -2862,26 +2910,32 @@ class api(object):
 
 
 def waitForResSet(echo: str, data):
-    if echo in gResReg:
-        gResReg[echo] = data
+    with _gResLock:
+        if echo in gResReg:
+            gResReg[echo] = data
+            evt = gResEvents.get(echo)
+            if evt is not None:
+                evt.set()
 
 
 def waitForResReady(echo: str):
-    gResReg[echo] = None
+    with _gResLock:
+        gResReg[echo] = None
+        gResEvents[echo] = threading.Event()
 
 
-def waitForRes(echo: str):
-    res = None
-    interval = 0.1
-    limit = 30
-    index_limit = int(limit / interval)
-    for i in range(index_limit):
-        time.sleep(interval)
-        if (
-            echo in gResReg
-            and gResReg[echo] is not None
-        ):
-            res = gResReg[echo]
-            gResReg.pop(echo)
-            break
-    return res
+def waitForRes(echo: str, timeout: float = 30.0):
+    with _gResLock:
+        evt = gResEvents.get(echo)
+        if evt is None:
+            return None
+    try:
+        is_ready = evt.wait(timeout=timeout)
+        with _gResLock:
+            if is_ready and echo in gResReg and gResReg[echo] is not None:
+                return gResReg[echo]
+            return None
+    finally:
+        with _gResLock:
+            gResReg.pop(echo, None)
+            gResEvents.pop(echo, None)

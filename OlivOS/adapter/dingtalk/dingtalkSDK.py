@@ -360,9 +360,10 @@ class api_templet(object):
 
             msg_res = None
             if req_type == 'POST':
-                msg_res = req.request(
+                msg_res = OlivOS.webTool.pooled_request(
                     "POST",
                     send_url,
+                    req_module=req,
                     headers=headers,
                     data=payload,
                     proxies=OlivOS.webTool.get_system_proxy(),
@@ -370,9 +371,10 @@ class api_templet(object):
                     **request_args
                 )
             elif req_type == 'GET':
-                msg_res = req.request(
+                msg_res = OlivOS.webTool.pooled_request(
                     "GET",
                     send_url,
+                    req_module=req,
                     headers=headers,
                     proxies=OlivOS.webTool.get_system_proxy(),
                     timeout=OlivOS.webTool.OlivOS_http_timeout,
@@ -382,7 +384,11 @@ class api_templet(object):
             if self.bot_info.debug_mode:
                 if self.bot_info.debug_logger is not None:
                     self.bot_info.debug_logger.log(
-                        0, OlivOS.L10NAPI.t('{0} - sending succeed: {1}', self.node_ext, msg_res.text))
+                        0, OlivOS.L10NAPI.t(
+                            '{0} - sending succeed: {1}',
+                            getattr(self, 'node_ext', self.route),
+                            msg_res.text
+                        ))
 
             t = msg_res.text
             try:
@@ -784,8 +790,16 @@ def get_Event_from_SDK(target_event):
                 message_para_list.append(OlivOS.messageAPI.PARA.image(path))
             elif data_raw["msgtype"] == "video":
                 download_code = data_raw["content"]["downloadCode"]
-                videoType = data_raw["content"]["videoType"]
-                path = _download_file(target_event, download_code, f".{videoType}", "videos")
+                raw_video_type = str(data_raw["content"].get("videoType") or "").strip().lower()
+                if (
+                    1 <= len(raw_video_type) <= 8
+                    and raw_video_type.isascii()
+                    and raw_video_type.isalnum()
+                ):
+                    safe_video_type = raw_video_type
+                else:
+                    safe_video_type = "mp4"
+                path = _download_file(target_event, download_code, f".{safe_video_type}", "videos")
                 message_para_list.append(OlivOS.messageAPI.PARA.video(path))
             elif data_raw["msgtype"] == "file":
                 # TODO: 文件接收事件，尚未实现
@@ -852,10 +866,9 @@ def get_Event_from_SDK(target_event):
                 target_event.data.sender['sex'] = 'unknown'
                 target_event.data.sender['age'] = 0
 
-                if "isAdmin" in data_raw:
-                    if data_raw["isAdmin"]:
-                        target_event.data.sender['role'] = 'admin'
                 target_event.data.sender['role'] = 'member'
+                if data_raw.get("isAdmin"):
+                    target_event.data.sender['role'] = 'admin'
 
                 target_event.data.host_id = None
 
@@ -988,8 +1001,8 @@ def _download_file(target_event, downloadCode, file_ext=".png", file_type="image
         url = _get_file_url(target_event, downloadCode)
         if url is None:
             return
-        req_obj = req.request(
-            "GET", url, proxies=OlivOS.webTool.get_system_proxy(),
+        req_obj = OlivOS.webTool.pooled_request(
+            "GET", url, req_module=req, proxies=OlivOS.webTool.get_system_proxy(),
             timeout=OlivOS.webTool.OlivOS_http_timeout_transfer
         )
         if req_obj.status_code == 200:
@@ -1032,8 +1045,8 @@ def _set_image_upload_fast(target_event, url: str):
                     'User-Agent': OlivOS.infoAPI.OlivOS_Header_UA
                 }
                 msg_res = None
-                msg_res = req.request(
-                    "GET", send_url, headers=headers,
+                msg_res = OlivOS.webTool.pooled_request(
+                    "GET", send_url, req_module=req, headers=headers,
                     timeout=OlivOS.webTool.OlivOS_http_timeout_transfer
                 )
                 pic_file = msg_res.content

@@ -14,11 +14,9 @@ _  / / /_  /  __  / __ | / /_  / / /____ \
 @Desc      :   None
 '''
 
-import time
 import json
 import websocket
 import uuid
-import threading
 
 import OlivOS
 
@@ -32,7 +30,7 @@ gCheckList = [
 modelName = 'OPQBotLinkServerAPI'
 
 
-class server(OlivOS.API.Proc_templet):
+class server(OlivOS.webTool.WSLinkRouterMixin, OlivOS.API.Proc_templet):
     def __init__(self, Proc_name, scan_interval=0.001, dead_interval=1, rx_queue=None, tx_queue=None, logger_proc=None,
                  debug_mode=False, bot_info_dict=None):
         OlivOS.API.Proc_templet.__init__(
@@ -53,6 +51,7 @@ class server(OlivOS.API.Proc_templet):
             'ws_item': None
         }
         self.Proc_data['platform_bot_info_dict'] = None
+        self._init_ws_lifecycle()
 
     def run(self):
         wsPath = (
@@ -65,18 +64,16 @@ class server(OlivOS.API.Proc_templet):
                         wsPath,
                         prefix=modelName)
         )  # noqa: E124
-        threading.Thread(
-            target=self.message_router,
-            args=()
-        ).start()
-        while True:
+        self._start_daemon_router()
+        while not self._stop_event.is_set():
             try:
                 self.Proc_data['extend_data']['websocket_url'] = wsPath
             except Exception:
                 self.Proc_data['extend_data']['websocket_url'] = None
             if self.Proc_data['extend_data']['websocket_url'] is not None:
                 self.run_websocket_rx_connect_start()
-            time.sleep(self.Proc_info.scan_interval)
+            if self._wait_reconnect_backoff():
+                break
 
     def on_message(self, ws, message):
         try:
@@ -103,6 +100,7 @@ class server(OlivOS.API.Proc_templet):
                         prefix=modelName))
 
     def on_open(self, ws: websocket.WebSocketApp):
+        self._reset_reconnect_backoff()
         self.log(2, OlivOS.L10NAPI.t(
                         'OlivOS OPQBot link server [{0}] websocket link start',
                         self.Proc_name,
@@ -129,17 +127,4 @@ class server(OlivOS.API.Proc_templet):
                         prefix=modelName))
 
     def message_router(self):
-        while True:
-            if self.Proc_data['extend_data']['ws_obj'] is None or self.Proc_info.rx_queue.empty():
-                time.sleep(self.Proc_info.scan_interval)
-            else:
-                try:
-                    rx_packet_data = self.Proc_info.rx_queue.get(block=False)
-                except Exception:
-                    rx_packet_data = None
-                if rx_packet_data is not None:
-                    if 'data' in rx_packet_data.key and 'action' in rx_packet_data.key['data']:
-                        if 'send' == rx_packet_data.key['data']['action']:
-                            if 'data' in rx_packet_data.key['data']:
-                                # print(rx_packet_data.key['data']['data'])
-                                self.Proc_data['extend_data']['ws_obj'].send(rx_packet_data.key['data']['data'])
+        self._run_ws_message_router()

@@ -894,6 +894,26 @@ class shallow(API.Proc_templet):
         if plugin_event.active:
             if plugin_event_bot_hash in self.Proc_data['bot_info_dict']:
                 plugin_event.bot_info = self.Proc_data['bot_info_dict'][plugin_event_bot_hash]
+            elif (
+                plugin_event.platform['sdk'] == 'milky'
+                and plugin_event.platform['model'] in OlivOS.milkyAutoServerAPI.gCheckList
+            ):
+                # 兼容既有 account.json 中以 sdk='onebot' 存储的 Milky 账号哈希
+                legacy_bot_hash = API.getBotHash(
+                    bot_id=plugin_event.base_info['self_id'],
+                    platform_sdk='onebot',
+                    platform_platform=plugin_event.platform['platform'],
+                    platform_model=plugin_event.platform['model']
+                )
+                if legacy_bot_hash in self.Proc_data['bot_info_dict']:
+                    plugin_event_bot_hash = legacy_bot_hash
+                    plugin_event.bot_info = self.Proc_data['bot_info_dict'][legacy_bot_hash]
+                else:
+                    self.log(3, OlivOS.L10NAPI.t(
+                                    'Account [{0}] not found, please check your account config',
+                                    str(plugin_event.base_info['self_id']),
+                                    prefix=modelName))
+                    plugin_event.active = False
             elif plugin_event.plugin_info['func_type'] in ['menu']:
                 pass
             else:
@@ -909,6 +929,9 @@ class shallow(API.Proc_templet):
                 disabled_accounts_snapshot = self.plugin_disabled_accounts
             is_menu_event = plugin_event.plugin_info.get('func_type') == 'menu'
             platform = plugin_event.platform
+            sdks = ('all', platform['sdk'])
+            if platform['sdk'] == 'milky':
+                sdks = ('all', 'milky', 'onebot')
             # QQ V2 入站标记为 default；同时支持插件按实际账号模式订阅。
             models = ('all', platform['model'])
             if platform['sdk'] == 'qqGuildv2_link' and plugin_event.bot_info is not None:
@@ -916,7 +939,7 @@ class shallow(API.Proc_templet):
             for plugin_models_index_this in self.plugin_models_call_list:
                 # 同一条 support 必须同时满足三项条件，不能跨声明拼出一次匹配。
                 if any(
-                    (platform['sdk'] == 'all' or support['sdk'] in ('all', platform['sdk']))
+                    (platform['sdk'] == 'all' or support['sdk'] in sdks)
                     and (platform['platform'] == 'all' or support['platform'] in ('all', platform['platform']))
                     and (platform['model'] == 'all' or support['model'] in models)
                     for support in self.plugin_models_dict[plugin_models_index_this]['support']

@@ -604,11 +604,11 @@ def test_kook_send_msg_card_text_media_and_direct(kook_http, monkeypatch):
     OlivOS.kaiheilaSDK.event_action.send_msg(event, 7, message)
     OlivOS.kaiheilaSDK.event_action.send_msg(event, 42, message, flag_direct=True)
     OlivOS.kaiheilaSDK.event_action.send_msg(event, 7, message, message_type_in='text')
-    # 卡片两次各发一条；文本模式先发文本，再单独发图片。
-    assert len(kook_http.calls) == 5
+    # 卡片两次各发一条；文本模式先发文本，再单独发图片（不重复重发前文）。
+    assert len(kook_http.calls) == 4
     assert kook_http.calls[0].url.endswith('/message/create')
     assert kook_http.calls[1].url.endswith('/direct-message/create')
-    assert [json_body(call)['type'] for call in kook_http.calls[2:]] == [9, 2, 9]
+    assert [json_body(call)['type'] for call in kook_http.calls[2:]] == [9, 2]
     assert [kind for _, kind in uploaded] == ['images', 'videos', 'audios'] * 2 + ['images']
 
 

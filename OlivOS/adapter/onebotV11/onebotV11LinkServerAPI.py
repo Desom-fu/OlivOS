@@ -14,6 +14,7 @@ _  / / /_  /  __  / __ | / /_  / / /____ \
 @Desc      :   OneBot11 WebSocket-Forward Server Implementation
 '''
 
+import ipaddress
 import json
 import queue
 import asyncio
@@ -21,7 +22,7 @@ import threading
 import websockets
 import traceback
 from dataclasses import dataclass
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 import OlivOS
 
@@ -63,22 +64,41 @@ class ServerConf:
         Args:
             post_info (OlivOS.API.bot_info_T.post_info_T): 通信相关的信息结构体
         """
-        tmp_host = post_info.host
+        tmp_host = str(post_info.host or '').strip()
+        if tmp_host and '://' not in tmp_host:
+            tmp_host = 'ws://' + tmp_host
         parsed = urlparse(tmp_host)
-        scheme = parsed.scheme
-        host = parsed.hostname
+        scheme = parsed.scheme or 'ws'
+        host = parsed.hostname or ''
         port = parsed.port
-        route = parsed.path
-        query = parsed.query
-        if parsed.query:
+        if port is None and getattr(post_info, 'port', None) not in (None, '', -1, 0):
+            try:
+                port = int(post_info.port)
+            except (TypeError, ValueError):
+                port = None
+        route = parsed.path or ''
+        query = parsed.query or ''
+        if query:
             route += '?' + query
+        url_host = host
+        if host:
+            try:
+                if ipaddress.ip_address(host).version == 6:
+                    url_host = f"[{host}]"
+            except ValueError:
+                pass
         if port is None:
-            url = f"{scheme}://{host}:55001{route}"
+            if scheme.lower() in ('ws', 'wss'):
+                # 若原地址未显式带端口且为标准 wss/ws，仅在旧式裸 ws 无端口时保留兼容默认端口 55001；wss 保持默认 443
+                netloc = url_host if scheme.lower() == 'wss' else f"{url_host}:55001"
+            else:
+                netloc = f"{url_host}:55001"
         else:
-            url = f"{scheme}://{host}:{port}{route}"
+            netloc = f"{url_host}:{port}"
+        url = urlunparse((scheme, netloc, parsed.path or '', '', query, ''))
         token = OlivOS.webTool.normalize_access_token(post_info.access_token)
         if token is None:
-            token = OlivOS.webTool.access_token_from_query(parsed.query)
+            token = OlivOS.webTool.access_token_from_query(query)
         url = OlivOS.webTool.append_access_token_query(url, token)
         return cls(url=url, host=host, port=port, token=token, route=route)
 
@@ -168,22 +188,63 @@ class server(OlivOS.API.Proc_templet):
         self.debug_mode = debug_mode
         self.running_event = threading.Event()
         self.running_event.set()
+        self._loop = None
+        self._main_task = None
 
-    def start(self) -> threading.Thread:
+    def _run_loop(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            self._main_task = loop.create_task(self.run())
+            loop.run_until_complete(self._main_task)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._main_task = None
+            self._loop = None
+            try:
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            except Exception:
+                pass
+            loop.close()
+
+    def on_terminate(self) -> None:
+        """优雅停止正向 WebSocket 线程并关闭当前连接。"""
+        self.running_event.clear()
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            def _cancel():
+                if self.ws_conn is not None:
+                    asyncio.ensure_future(self.ws_conn.close())
+                if self._main_task is not None and not self._main_task.done():
+                    self._main_task.cancel()
+            try:
+                loop.call_soon_threadsafe(_cancel)
+            except RuntimeError:
+                pass
+
+    def start(self) -> OlivOS.API.StoppableThread:
         """启动入口
 
         Returns:
-            threading.Thread: 运行本服务器的线程
+            OlivOS.API.StoppableThread: 运行本服务器的线程
         """
-        proc_this = threading.Thread(
-            target=lambda: asyncio.run(self.run()),
+        proc_this = OlivOS.API.StoppableThread(
+            target=self._run_loop,
             name=self.Proc_name,
             daemon=self.deamon  # I come being a demon!
         )
+        proc_this.root = self
         proc_this.start()
         return proc_this
 
-    def start_unity(self, mode='threading') -> threading.Thread:
+    def start_unity(self, mode='threading') -> OlivOS.API.StoppableThread:
         """Unity启动入口
 
         Args:

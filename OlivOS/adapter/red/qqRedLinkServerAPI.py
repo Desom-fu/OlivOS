@@ -14,11 +14,9 @@ _  / / /_  /  __  / __ | / /_  / / /____ \
 @Desc      :   None
 '''
 
-import time
 import json
 import websocket
 import uuid
-import threading
 import traceback
 
 import OlivOS
@@ -30,7 +28,7 @@ gCheckList = [
 ]
 
 
-class server(OlivOS.API.Proc_templet):
+class server(OlivOS.webTool.WSLinkRouterMixin, OlivOS.API.Proc_templet):
     def __init__(
         self,
         Proc_name,
@@ -60,14 +58,12 @@ class server(OlivOS.API.Proc_templet):
             'ws_item': None
         }
         self.Proc_data['platform_bot_info_dict'] = None
+        self._init_ws_lifecycle()
 
     def run(self):
         self.log(2, OlivOS.L10NAPI.t('OlivOS qqRed link server [{0}] is running', self.Proc_name, prefix=modelName))
-        threading.Thread(
-            target=self.message_router,
-            args=()
-        ).start()
-        while True:
+        self._start_daemon_router()
+        while not self._stop_event.is_set():
             try:
                 self.Proc_data['extend_data']['websocket_url'] = (
                     f"{self.Proc_data['bot_info_dict'].post_info.host}:{self.Proc_data['bot_info_dict'].post_info.port}"
@@ -76,7 +72,8 @@ class server(OlivOS.API.Proc_templet):
                 self.Proc_data['extend_data']['websocket_url'] = None
             if self.Proc_data['extend_data']['websocket_url'] is not None:
                 self.run_websocket_rx_connect_start()
-            time.sleep(self.Proc_info.scan_interval)
+            if self._wait_reconnect_backoff():
+                break
 
     def on_message(self, ws, message):
         try:
@@ -102,6 +99,7 @@ class server(OlivOS.API.Proc_templet):
                         prefix=modelName))
 
     def on_open(self, ws: websocket.WebSocketApp):
+        self._reset_reconnect_backoff()
         ws.send(
             OlivOS.qqRedSDK.PAYLOAD.metaConnect(
                 token=self.Proc_data['bot_info_dict'].post_info.access_token
@@ -133,16 +131,4 @@ class server(OlivOS.API.Proc_templet):
                         prefix=modelName))
 
     def message_router(self):
-        while True:
-            if self.Proc_data['extend_data']['ws_obj'] is None or self.Proc_info.rx_queue.empty():
-                time.sleep(self.Proc_info.scan_interval)
-            else:
-                try:
-                    rx_packet_data = self.Proc_info.rx_queue.get(block=False)
-                except Exception:
-                    rx_packet_data = None
-                if rx_packet_data is not None:
-                    if 'data' in rx_packet_data.key and 'action' in rx_packet_data.key['data']:
-                        if 'send' == rx_packet_data.key['data']['action']:
-                            if 'data' in rx_packet_data.key['data']:
-                                self.Proc_data['extend_data']['ws_obj'].send(rx_packet_data.key['data']['data'])
+        self._run_ws_message_router()

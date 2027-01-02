@@ -157,7 +157,18 @@ def get_Event_from_SDK(target_event):
                         target_event.data.sender['user_id'] = target_event.data.sender['id']
                         target_event.data.sender['sex'] = 'unknown'
                         target_event.data.sender['age'] = 0
-                        target_event.data.sender['role'] = 'owner'
+                        default_role = 'owner'
+                        bot_info_obj = getattr(target_event, 'bot_info', None)
+                        bot_extends = getattr(bot_info_obj, 'extends', None) if bot_info_obj is not None else None
+                        if isinstance(bot_extends, dict):
+                            cfg_role = bot_extends.get('default_role')
+                            if cfg_role in ('owner', 'admin', 'member'):
+                                default_role = cfg_role
+                        sender_obj = target_event.sdk_event.payload.get('sender')
+                        payload_role = sender_obj.get('role') if isinstance(sender_obj, dict) else None
+                        target_event.data.sender['role'] = (
+                            payload_role if payload_role in ('owner', 'admin', 'member') else default_role
+                        )
                         target_event.data.host_id = None
                         if target_event.platform['model'] in ['ff14']:
                             hash_tmp = hashlib.new('md5')
@@ -256,5 +267,8 @@ def send_ff14_post(plugin_event, message: str):
         'Content-Type': 'text/plain'
     }
     data = message.encode('UTF-8')
-    msg_res = req.request("POST", send_url, headers=headers, data=data, timeout=OlivOS.webTool.OlivOS_http_timeout)
+    msg_res = OlivOS.webTool.pooled_request(
+        "POST", send_url, req_module=req, headers=headers, data=data,
+        timeout=OlivOS.webTool.OlivOS_http_timeout
+    )
     return msg_res

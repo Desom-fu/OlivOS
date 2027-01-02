@@ -157,8 +157,8 @@ def accountFix(bot_info_dict, logger_proc):
             this_msg = OlivOS.kaiheilaSDK.API.getMe(
                 OlivOS.kaiheilaSDK.get_SDK_bot_info_from_Plugin_bot_info(bot_info_dict[bot_hash]))
             try:
-                # 刷新至真实bot_id
-                this_msg_res = this_msg.do_api()
+                # 刷新至真实bot_id（KOOK /api/v3/user/me 接口为 GET）
+                this_msg_res = this_msg.do_api('GET')
                 this_msg_res_obj = json.loads(this_msg_res)
                 if this_msg_res_obj['code'] == 0:
                     if type(this_msg_res_obj['data']['id']) is str:

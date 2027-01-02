@@ -14,6 +14,7 @@ _  / / /_  /  __  / __ | / /_  / / /____ \
 @Desc      :   OneBot11 WebSocket-Reverse Server Implementation
 '''
 
+import ipaddress
 import json
 import multiprocessing
 import queue
@@ -41,7 +42,7 @@ gCheckList = [
 
 DEFAULT_SCAN_INTERVAL = 0.001
 DEFAULT_DEAD_INTERVAL = 1
-QUEUE_TIMEOUT = 0.01
+QUEUE_TIMEOUT = 0.5
 
 
 @dataclass
@@ -135,29 +136,74 @@ class server(OlivOS.API.Proc_templet):
         self._active_links = multiprocessing.Value('i', 0)
         self.running_event = threading.Event()
         self.running_event.set()
+        self._loop = None
+        self._stop_async_event = None
+        self._main_task = None
+        self._client_queues = {}
+        self._dispatcher_active = False
 
     @property
     def active_links(self):
         """当前保持的 WebSocket 连接数。"""
         return self._active_links.value
 
-    def start(self) -> threading.Thread:
+    def _run_loop(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            self._main_task = loop.create_task(self.run())
+            loop.run_until_complete(self._main_task)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._main_task = None
+            self._stop_async_event = None
+            self._loop = None
+            try:
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            except Exception:
+                pass
+            loop.close()
+
+    def on_terminate(self) -> None:
+        """优雅停止反向 WebSocket 服务并释放监听端口。"""
+        self.running_event.clear()
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            def _stop():
+                if self._stop_async_event is not None:
+                    self._stop_async_event.set()
+                if self._main_task is not None and not self._main_task.done():
+                    self._main_task.cancel()
+            try:
+                loop.call_soon_threadsafe(_stop)
+            except RuntimeError:
+                pass
+
+    def start(self) -> OlivOS.API.StoppableThread:
         """启动入口
 
         重写自基类的start方法,强制使用线程来运行事件循环
 
         Returns:
-            threading.Thread: 运行事件循环的线程对象
+            OlivOS.API.StoppableThread: 运行事件循环的线程对象
         """
-        proc_this = threading.Thread(
-            target=lambda: asyncio.run(self.run()),
+        proc_this = OlivOS.API.StoppableThread(
+            target=self._run_loop,
             name=self.Proc_name,
             daemon=self.deamon  # 依旧仑质神秘小巧思
         )
+        proc_this.root = self
         proc_this.start()
         return proc_this
 
-    def start_unity(self, mode: str = 'threading') -> threading.Thread:
+    def start_unity(self, mode: str = 'threading') -> OlivOS.API.StoppableThread:
         """Unity启动入口
 
         重写自基类的start_unity方法,强制使用线程来运行事件循环
@@ -167,17 +213,52 @@ class server(OlivOS.API.Proc_templet):
             mode: 启动模式,默认为'threading',目前仅支持线程,且无法根据传入值切换
 
         Returns:
-            threading.Thread: 运行事件循环的线程对象
+            OlivOS.API.StoppableThread: 运行事件循环的线程对象
         """
         return self.start()
 
+    async def _dispatch_rx_queue(self) -> None:
+        """单一出站分发协程：避免多个客户端同时竞争读取共享 rx_queue。"""
+        self._dispatcher_active = True
+        try:
+            while self.running_event.is_set():
+                try:
+                    rx_packet_data = await asyncio.to_thread(
+                        self.Proc_info.rx_queue.get,
+                        timeout=QUEUE_TIMEOUT
+                    )
+                except queue.Empty:
+                    continue
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    self.on_error(e)
+                    continue
+                if rx_packet_data is None:
+                    continue
+                if not self._client_queues:
+                    continue
+                # 路由到最新建立的活跃连接，消除多连接竞争乱序
+                target_ws = next(reversed(self._client_queues))
+                target_q = self._client_queues.get(target_ws)
+                if target_q is not None:
+                    try:
+                        target_q.put_nowait(rx_packet_data)
+                    except asyncio.QueueFull:
+                        pass
+        finally:
+            self._dispatcher_active = False
+
     async def run(self) -> None:
         """运行WebSocket服务器的主运行循环"""
-        if not is_free_port(self.conf.host, self.conf.port):
+        if self.conf.port not in (0, None) and not is_free_port(self.conf.host, self.conf.port):
             self.on_occupy()
-            self.conf.port = get_free_port(self.conf.host)
+            return
 
+        stop_event = asyncio.Event()
+        self._stop_async_event = stop_event
         while self.running_event.is_set():
+            dispatcher_task = None
             try:
                 async with websockets.serve(
                     self.session,
@@ -186,13 +267,21 @@ class server(OlivOS.API.Proc_templet):
                     process_request=self.auther
                 ):
                     self.on_run()
-                    while self.running_event.is_set():
-                        await asyncio.sleep(1.0)
+                    dispatcher_task = asyncio.create_task(self._dispatch_rx_queue())
+                    while self.running_event.is_set() and not stop_event.is_set():
+                        try:
+                            await asyncio.wait_for(stop_event.wait(), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            pass
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 self.on_error(e)
-            if self.running_event.is_set():
+            finally:
+                if dispatcher_task is not None:
+                    dispatcher_task.cancel()
+                    await asyncio.gather(dispatcher_task, return_exceptions=True)
+            if self.running_event.is_set() and not stop_event.is_set():
                 await asyncio.sleep(1.0)
         self.on_lost()
 
@@ -236,12 +325,18 @@ class server(OlivOS.API.Proc_templet):
         """
         while True:
             try:
-                rx_packet_data: OlivOS.API.Control.packet = await asyncio.to_thread(
-                    self.Proc_info.rx_queue.get,
-                    timeout=QUEUE_TIMEOUT
-                )
+                client_q = self._client_queues.get(ws_conn) if self._dispatcher_active else None
+                if client_q is not None:
+                    rx_packet_data = await client_q.get()
+                else:
+                    rx_packet_data = await asyncio.to_thread(
+                        self.Proc_info.rx_queue.get,
+                        timeout=QUEUE_TIMEOUT
+                    )
+                if rx_packet_data is None or not isinstance(getattr(rx_packet_data, 'key', None), dict):
+                    continue
                 data_part = rx_packet_data.key.get('data', {})
-                if data_part.get('action') == 'send':
+                if isinstance(data_part, dict) and data_part.get('action') == 'send':
                     payload = data_part.get('data')
                     if payload is None:
                         continue
@@ -309,6 +404,7 @@ class server(OlivOS.API.Proc_templet):
         """
         with self._active_links.get_lock():
             self._active_links.value += 1
+        self._client_queues[ws_conn] = asyncio.Queue(maxsize=1024)
         self.on_open()
         rx_task = asyncio.create_task(self.rx(ws_conn))
         tx_task = asyncio.create_task(self.tx(ws_conn))
@@ -318,6 +414,7 @@ class server(OlivOS.API.Proc_templet):
         except asyncio.CancelledError:
             raise
         finally:
+            self._client_queues.pop(ws_conn, None)
             for task in pending:
                 task.cancel()
             if pending:
@@ -386,23 +483,35 @@ class server(OlivOS.API.Proc_templet):
         )
 
     def on_unauth(self, token: str) -> None:
-        """未验证通过的处理"""
+        """未验证通过的处理（脱敏记录 Token，防止明文凭据写入日志）。"""
         self.log(
             3,
             OlivOS.L10NAPI.t(
                 'OlivOS onebotV11 host server [{0}] websocket link unauthorized token: [{1}]',
                 self.Proc_name,
-                token,
+                OlivOS.webTool.mask_token(token),
                 prefix=modelName)
         )
 
 
+def _socket_family_for_host(host: str) -> int:
+    try:
+        ip_obj = ipaddress.ip_address(str(host).strip('[]'))
+        if ip_obj.version == 6:
+            return socket.AF_INET6
+    except ValueError:
+        pass
+    return socket.AF_INET
+
+
 def is_free_port(host, port: int) -> bool:
     """检查端口是否可用"""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+    family = _socket_family_for_host(host)
+    bind_host = str(host).strip('[]')
+    with socket.socket(family, socket.SOCK_STREAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            s.bind((host, port))
+            s.bind((bind_host, port))
             return True
         except (socket.error, OSError):
             return False
@@ -410,7 +519,9 @@ def is_free_port(host, port: int) -> bool:
 
 def get_free_port(host: str) -> int:
     """获取一个可用的端口号"""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind((host, 0))
+    family = _socket_family_for_host(host)
+    bind_host = str(host).strip('[]')
+    with socket.socket(family, socket.SOCK_STREAM) as s:
+        s.bind((bind_host, 0))
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         return s.getsockname()[1]
