@@ -55,12 +55,28 @@ def test_safe_extract_zip_blocks_traversal_symlink_and_bomb(tmp_path):
 
 
 def test_support_gbk_once_is_idempotent(tmp_path):
+    # 1. Genuine legacy GBK ZIP (UTF-8 flag bit 0x800 unset; raw GBK bytes in headers)
     archive = tmp_path / 'gbk.zip'
-    legacy_name = '中文配置.txt'.encode('gbk').decode('cp437')
+    gbk_bytes = '中文配置.txt'.encode('gbk')
+    placeholder = (b'a' * (len(gbk_bytes) - 4)) + b'.txt'
     with zipfile.ZipFile(archive, 'w') as zf:
-        zf.writestr(legacy_name, 'ok')
+        zf.writestr(placeholder.decode('ascii'), 'ok')
+    raw_zip = archive.read_bytes()
+    assert raw_zip.count(placeholder) == 2
+    archive.write_bytes(raw_zip.replace(placeholder, gbk_bytes))
+
     with zipfile.ZipFile(archive, 'r') as zf:
+        assert (zf.infolist()[0].flag_bits & 0x800) == 0
         safeProcessAPI.support_gbk_once(zf)
+        safeProcessAPI.support_gbk_once(zf)
+        assert zf.namelist() == ['中文配置.txt']
+
+    # 2. UTF-8 Chinese ZIP stays intact without corruption
+    utf8_archive = tmp_path / 'utf8.zip'
+    with zipfile.ZipFile(utf8_archive, 'w') as zf:
+        zf.writestr('中文配置.txt', 'ok')
+    with zipfile.ZipFile(utf8_archive, 'r') as zf:
+        assert (zf.infolist()[0].flag_bits & 0x800) != 0
         safeProcessAPI.support_gbk_once(zf)
         assert zf.namelist() == ['中文配置.txt']
 

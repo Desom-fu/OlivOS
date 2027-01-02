@@ -128,19 +128,27 @@ def safe_extract_zip(
             written = 0
             remaining_budget = max_total_size - total_written
             limit = min(info.file_size, remaining_budget)
-            with zf.open(info, 'r') as src, open(member_dest, 'wb') as dst:
-                while True:
-                    chunk = src.read(64 * 1024)
-                    if not chunk:
-                        break
-                    written += len(chunk)
-                    if written > limit:
-                        raise ValueError(
-                            f'Expanded ZIP member exceeds allowed size: {info.filename!r}'
-                        )
-                    dst.write(chunk)
-            if written != info.file_size:
-                raise ValueError(f'Expanded ZIP member size mismatch: {info.filename!r}')
+            try:
+                with zf.open(info, 'r') as src, open(member_dest, 'wb') as dst:
+                    while True:
+                        chunk = src.read(64 * 1024)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > limit:
+                            raise ValueError(
+                                f'Expanded ZIP member exceeds allowed size: {info.filename!r}'
+                            )
+                        dst.write(chunk)
+                if written != info.file_size:
+                    raise ValueError(f'Expanded ZIP member size mismatch: {info.filename!r}')
+            except BaseException:
+                try:
+                    if os.path.exists(member_dest):
+                        os.unlink(member_dest)
+                except OSError:
+                    pass
+                raise
             total_written += written
 
 

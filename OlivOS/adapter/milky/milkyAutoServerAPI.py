@@ -320,9 +320,13 @@ class server(OlivOS.API.Proc_templet):
         inflight = set()
         try:
             while self.running_event.is_set():
+                rx_queue = getattr(self.Proc_info, 'rx_queue', None)
+                if rx_queue is None:
+                    await asyncio.sleep(self.extra_conf.queue_timeout)
+                    continue
                 try:
                     rx_packet_data: OlivOS.API.Control.packet = await asyncio.to_thread(
-                        self.Proc_info.rx_queue.get,
+                        rx_queue.get,
                         timeout=self.extra_conf.queue_timeout
                     )
                     if rx_packet_data is None or not isinstance(getattr(rx_packet_data, 'key', None), dict):
@@ -339,6 +343,7 @@ class server(OlivOS.API.Proc_templet):
                     raise
                 except Exception as e:
                     self.on_error(e)
+                    await asyncio.sleep(0.1)
                     continue
 
                 task = asyncio.create_task(self._post_action(api_data, sem))

@@ -985,6 +985,11 @@ class server(OlivOS.API.Proc_templet):
         route = request.path if upload else '<body-limit>'
         remote = getattr(request, 'remote', '')
         host_header = getattr(request, 'host', None)
+        early_headers = {
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+            'Referrer-Policy': 'no-referrer',
+        }
         # 在读取请求体（特别是最高 100MiB 上传体）之前先完成 Token 前置鉴权，阻断未认证磁盘/内存 DoS。
         if request.path.startswith('/api/') and request.path not in ('/api/health', '/api/login'):
             token = request.headers.get('X-Auth-Token', '')
@@ -993,12 +998,14 @@ class server(OlivOS.API.Proc_templet):
                 message = self.authentication_error(auth_status, token)
                 self.log_access(request.method, request.path, auth_status, remote, started_at, message,
                                 request.headers.get('Origin'), host_header)
-                headers = {'Retry-After': '60'} if auth_status == 429 else None
+                headers = dict(early_headers)
+                if auth_status == 429:
+                    headers['Retry-After'] = '60'
                 return web.json_response({'error': message}, status=auth_status, headers=headers)
         if request.content_length is not None and request.content_length > limit:
             self.log_access(request.method, route, 413, remote, started_at, too_large['error'],
                             request.headers.get('Origin'), host_header)
-            return web.json_response(too_large, status=413)
+            return web.json_response(too_large, status=413, headers=early_headers)
         # 上传体与插件事件体超过 1 MiB 后转入临时文件，并通过线程池异步落盘避免阻塞事件循环。
         spool_threshold = 1024 * 1024
         buffer = tempfile.SpooledTemporaryFile(max_size=spool_threshold) if upload else io.BytesIO()
@@ -1009,7 +1016,7 @@ class server(OlivOS.API.Proc_templet):
                 if length > limit:
                     self.log_access(request.method, route, 413, remote, started_at, too_large['error'],
                                     request.headers.get('Origin'), host_header)
-                    return web.json_response(too_large, status=413)
+                    return web.json_response(too_large, status=413, headers=early_headers)
                 if upload and (length > spool_threshold or getattr(body, '_rolled', False)):
                     await asyncio.to_thread(body.write, chunk)
                 else:

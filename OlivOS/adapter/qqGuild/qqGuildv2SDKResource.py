@@ -137,6 +137,8 @@ class event_action_common(object):
                     raise ValueError('local resource exceeds size limit')
                 data = _common.base64.b64decode(data_raw.encode('utf-8'))
             else:
+                if len(data_raw) > max_size * 3:
+                    raise ValueError('local resource exceeds size limit')
                 data = _common.parse.unquote_to_bytes(data_raw)
             if len(data) > max_size:
                 raise ValueError('local resource exceeds size limit')

@@ -393,7 +393,20 @@ class _PinnedMarketHTTPAdapter(requests.adapters.HTTPAdapter):
 
     def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):
         parsed = urlsplit(request.url)
-        return self._pinned_pool(parsed.scheme.lower(), parsed.port)
+        scheme = parsed.scheme.lower()
+        if hasattr(self, 'build_connection_pool_key_attributes'):
+            host_params, pool_kwargs = self.build_connection_pool_key_attributes(request, verify, cert)
+            pool_kwargs = dict(pool_kwargs)
+            if scheme == 'https':
+                pool_kwargs['server_hostname'] = self._target_hostname
+                pool_kwargs['assert_hostname'] = self._target_hostname
+            return self.poolmanager.connection_from_host(
+                self._pinned_ip,
+                port=host_params.get('port') or parsed.port or (443 if scheme == 'https' else 80),
+                scheme=scheme,
+                pool_kwargs=pool_kwargs,
+            )
+        return self._pinned_pool(scheme, parsed.port)
 
     def get_connection(self, url, proxies=None):
         parsed = urlsplit(url)

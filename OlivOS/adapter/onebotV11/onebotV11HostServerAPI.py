@@ -222,9 +222,13 @@ class server(OlivOS.API.Proc_templet):
         self._dispatcher_active = True
         try:
             while self.running_event.is_set():
+                rx_queue = getattr(self.Proc_info, 'rx_queue', None)
+                if rx_queue is None:
+                    await asyncio.sleep(QUEUE_TIMEOUT)
+                    continue
                 try:
                     rx_packet_data = await asyncio.to_thread(
-                        self.Proc_info.rx_queue.get,
+                        rx_queue.get,
                         timeout=QUEUE_TIMEOUT
                     )
                 except queue.Empty:
@@ -233,6 +237,7 @@ class server(OlivOS.API.Proc_templet):
                     raise
                 except Exception as e:
                     self.on_error(e)
+                    await asyncio.sleep(0.1)
                     continue
                 if rx_packet_data is None:
                     continue

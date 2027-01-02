@@ -88,17 +88,22 @@ def _log_qq_rich_message_failure(target_event, api_obj, operation):
 
 
 _CGNAT_NET = _common.ipaddress.ip_network('100.64.0.0/10')
+_SIXTOFOUR_NET = _common.ipaddress.ip_network('2002::/16')
+_TEREDO_NET = _common.ipaddress.ip_network('2001::/32')
 
 
 def _is_non_public_ip(ip_obj):
     if (
-        ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved
+        not ip_obj.is_global or ip_obj.is_private or ip_obj.is_loopback
+        or ip_obj.is_link_local or ip_obj.is_reserved
         or ip_obj.is_multicast or ip_obj.is_unspecified
     ):
         return True
     if ip_obj.version == 4 and ip_obj in _CGNAT_NET:
         return True
     if ip_obj.version == 6:
+        if ip_obj in _SIXTOFOUR_NET or ip_obj in _TEREDO_NET:
+            return True
         if ip_obj.ipv4_mapped is not None and _is_non_public_ip(ip_obj.ipv4_mapped):
             return True
         if ip_obj.sixtofour is not None and _is_non_public_ip(ip_obj.sixtofour):

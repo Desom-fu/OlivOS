@@ -429,6 +429,8 @@ def test_onebot_sdk_bugfixes(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_flask_server_signature_body_limit_and_malformed_json(monkeypatch):
+    monkeypatch.setattr(OlivOS.flaskServerAPI, '_http_post_servers', [])
+    monkeypatch.setattr(OlivOS.flaskServerAPI, '_retired_activity', {})
     bot = OlivOS.API.bot_info_T(
         id=10001, server_type='post', host='http://127.0.0.1', port=5700,
         access_token='NONEED', platform_sdk='onebot', platform_platform='qq', platform_model='default'

@@ -1577,7 +1577,7 @@ function updateSidebarToggle() {
   });
   if (mobile) {
     const collapsed = !state.sidebarOpen;
-    if (collapsed && sidebar.contains(document.activeElement)) {
+    if (collapsed && typeof sidebar.contains === 'function' && sidebar.contains(document.activeElement)) {
       document.activeElement?.blur?.();
     }
     sidebar.inert = collapsed;
@@ -1949,9 +1949,7 @@ async function login(ev, token = null, ticket = null) {
     $('login').hidden = true;
     $('loading').hidden = true;
     showWithMotion($('shell'), { durationMs: 220 });
-    window.dispatchEvent(new CustomEvent('olivos:auth-changed', {
-      detail: { authenticated: true, page: state.page },
-    }));
+    dispatchAuthChanged(true, state.page);
     updateBackToTop();
     syncAllSegmentedIndicators({ immediate: true });
     if (state.page === 'logs') renderLogs();
@@ -1993,9 +1991,7 @@ async function login(ev, token = null, ticket = null) {
     state.session = '';
     $('shell').hidden = true;
     $('login').hidden = false;
-    window.dispatchEvent(new CustomEvent('olivos:auth-changed', {
-      detail: { authenticated: false, page: null },
-    }));
+    dispatchAuthChanged(false, null);
     $('login-error').textContent = localizeNetworkError(error).message;
   } finally {
     if (generation === state.authGeneration) {
@@ -2013,6 +2009,13 @@ async function logout() {
   }).catch(() => {});
   resetLogin();
   await pending;
+}
+function dispatchAuthChanged(authenticated, page = null) {
+  if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('olivos:auth-changed', {
+      detail: { authenticated: Boolean(authenticated), page },
+    }));
+  }
 }
 function resetLogin(message = '', kind = 'error', { keepUpdate = false, keepAction = null } = {}) {
   const keptAction = keepAction || (keepUpdate ? 'update' : null);
@@ -2111,9 +2114,7 @@ function resetLogin(message = '', kind = 'error', { keepUpdate = false, keepActi
   $('loading').hidden = true;
   $('shell').hidden = true;
   showWithMotion($('login'), { durationMs: 220 });
-  window.dispatchEvent(new CustomEvent('olivos:auth-changed', {
-    detail: { authenticated: false, page: null },
-  }));
+  dispatchAuthChanged(false, null);
   lastStatusCards = null;
   clearingNotifications = false;
   cancelMotion($('notification-list'));
@@ -16969,7 +16970,10 @@ window.addEventListener('pagehide', () => {
   overlayScrollbarAPI?.dispose?.();
 });
 window.addEventListener('pageshow', (ev) => {
-  if (ev.persisted && state.token) login(null, state.token);
+  if (ev.persisted) {
+    initOverlayScrollbars();
+    if (state.token) login(null, state.token);
+  }
 });
 window.addEventListener('hashchange', () => {
   const ticket = takeLoginTicket();

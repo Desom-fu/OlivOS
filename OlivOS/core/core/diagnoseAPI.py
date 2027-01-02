@@ -53,6 +53,7 @@ _SECRET_REDACT_RE = re.compile(
 )
 _LOGGER_STOP_LOCK = threading.Lock()
 _LOGGER_STOP_EVENTS = weakref.WeakKeyDictionary()
+_LOGGER_FILE_LOCKS = weakref.WeakKeyDictionary()
 _ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
 
 
@@ -420,40 +421,49 @@ class logger(API.Proc_templet):
         except OSError:
             pass
 
+    def _get_logfile_lock(self):
+        with _LOGGER_STOP_LOCK:
+            lock = _LOGGER_FILE_LOCKS.get(self)
+            if lock is None:
+                lock = threading.RLock()
+                _LOGGER_FILE_LOCKS[self] = lock
+            return lock
+
     def save_logfile(self):
-        lines = self.Proc_data['data_tmp'].get('logfile_lines')
-        legacy_text = self.Proc_data['data_tmp'].get('logfile', '')
-        if not lines and not legacy_text:
-            return
-        payload = (legacy_text + ''.join(lines)) if lines else legacy_text
-        if not payload:
-            return
-        today_str = str(time.strftime('%Y-%m-%d', time.localtime()))
-        file_name = logfile_file % today_str
-        payload_bytes = len(payload.encode('utf-8', errors='replace'))
-        any_succeeded = False
-        for file_name_this in (file_name, logfile_file_unity):
-            target_path = os.path.join(logfile_dir, file_name_this)
-            try:
-                releaseDir(logfile_dir)
-                self._rotate_if_needed(target_path, payload_bytes)
-                with open(target_path, 'a+', encoding='utf-8') as logfile_f:
-                    logfile_f.write(payload)
-                any_succeeded = True
-            except (OSError, ValueError):
-                # 磁盘满、文件被占用时不能让日志线程跟着退出
-                self.report_sink_error()
-        if any_succeeded:
-            self.Proc_data['data_tmp']['logfile'] = ''
-            self.Proc_data['data_tmp']['logfile_lines'] = []
-            self.Proc_data['data_tmp']['logfile_bytes'] = 0
-            self._prune_old_daily_logs(today_str)
-        elif payload_bytes > logfile_max_buffer_bytes:
-            # 磁盘持续不可写时截断最旧缓冲防止 OOM
-            trimmed = payload[-logfile_max_buffer_bytes // 2:]
-            self.Proc_data['data_tmp']['logfile'] = trimmed
-            self.Proc_data['data_tmp']['logfile_lines'] = []
-            self.Proc_data['data_tmp']['logfile_bytes'] = len(trimmed.encode('utf-8', errors='replace'))
+        with self._get_logfile_lock():
+            lines = self.Proc_data['data_tmp'].get('logfile_lines')
+            legacy_text = self.Proc_data['data_tmp'].get('logfile', '')
+            if not lines and not legacy_text:
+                return
+            payload = (legacy_text + ''.join(lines)) if lines else legacy_text
+            if not payload:
+                return
+            today_str = str(time.strftime('%Y-%m-%d', time.localtime()))
+            file_name = logfile_file % today_str
+            payload_bytes = len(payload.encode('utf-8', errors='replace'))
+            any_succeeded = False
+            for file_name_this in (file_name, logfile_file_unity):
+                target_path = os.path.join(logfile_dir, file_name_this)
+                try:
+                    releaseDir(logfile_dir)
+                    self._rotate_if_needed(target_path, payload_bytes)
+                    with open(target_path, 'a+', encoding='utf-8') as logfile_f:
+                        logfile_f.write(payload)
+                    any_succeeded = True
+                except (OSError, ValueError):
+                    # 磁盘满、文件被占用时不能让日志线程跟着退出
+                    self.report_sink_error()
+            if any_succeeded:
+                self.Proc_data['data_tmp']['logfile'] = ''
+                self.Proc_data['data_tmp']['logfile_lines'] = []
+                self.Proc_data['data_tmp']['logfile_bytes'] = 0
+                self._prune_old_daily_logs(today_str)
+            elif payload_bytes > logfile_max_buffer_bytes:
+                # 磁盘持续不可写时截断最旧缓冲防止 OOM
+                trimmed = payload[-logfile_max_buffer_bytes // 2:]
+                self.Proc_data['data_tmp']['logfile'] = trimmed
+                self.Proc_data['data_tmp']['logfile_lines'] = []
+                self.Proc_data['data_tmp']['logfile_bytes'] = len(trimmed.encode('utf-8', errors='replace'))
 
     def log_output_shader_key(self, key=None):
         keylist = key
@@ -623,11 +633,13 @@ class logger(API.Proc_templet):
             # 日志文件不能跟着一起停写——这正是「日志莫名断流」的成因之一。
             if 'logfile' in tmp_logger_mode_list:
                 line_with_nl = '%s\n' % log_output_str
-                self.Proc_data['data_tmp'].setdefault('logfile_lines', []).append(line_with_nl)
-                self.Proc_data['data_tmp']['logfile_bytes'] = (
-                    self.Proc_data['data_tmp'].get('logfile_bytes', 0) + len(line_with_nl)
-                )
-                if flag_need_refresh or self.Proc_data['data_tmp']['logfile_bytes'] >= 65536:
+                with self._get_logfile_lock():
+                    self.Proc_data['data_tmp'].setdefault('logfile_lines', []).append(line_with_nl)
+                    self.Proc_data['data_tmp']['logfile_bytes'] = (
+                        self.Proc_data['data_tmp'].get('logfile_bytes', 0) + len(line_with_nl)
+                    )
+                    should_flush = flag_need_refresh or self.Proc_data['data_tmp']['logfile_bytes'] >= 65536
+                if should_flush:
                     self.save_logfile()
             for tmp_logger_mode_list_this in tmp_logger_mode_list:
                 if tmp_logger_mode_list_this not in ['console', 'console_color']:

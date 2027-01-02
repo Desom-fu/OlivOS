@@ -67,7 +67,7 @@ def readOut(_file: str, _mode='rb'):
                 'Legacy pickle file [%s] is disabled by default; '
                 'set OLIVOS_ALLOW_LEGACY_PICKLE=1 to enable read-only migration.'
                 % _file
-            )
+            ) from None
         return pickle.loads(raw)
 
 
