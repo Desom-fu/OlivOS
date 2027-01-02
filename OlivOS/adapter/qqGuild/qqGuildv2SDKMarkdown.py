@@ -384,14 +384,14 @@ class event_action_common(object):
         parsed = _common.parse.urlparse(resource)
         if parsed.scheme == 'file':
             if parsed.netloc not in ('', 'localhost'):
-                raise ValueError(_common.OlivOS.L10NAPI.t('Remote UNC file URI is not allowed'))
+                raise ValueError('Remote UNC file URI is not allowed')
             file_path = _common.parse.unquote(parsed.path)
             if _common.re.match(r'^/[a-zA-Z]:/', file_path):
                 file_path = file_path[1:]
         else:
             file_path = resource
         if isinstance(file_path, str) and file_path.startswith(('\\\\', '//')):
-            raise ValueError(_common.OlivOS.L10NAPI.t('Remote UNC file URI is not allowed'))
+            raise ValueError('Remote UNC file URI is not allowed')
         file_path = _common.OlivOS.contentAPI.resourcePathTransform('images', file_path)
         chunks = []
         total_size = 0

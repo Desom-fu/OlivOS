@@ -15,14 +15,45 @@ _  / / /_  /  __  / __ | / /_  / / /____ \
 '''
 
 import contextvars
-import copy
 import os
+import threading
 
 import OlivOS
 
 LANGUAGE_ENV = 'OLIVOS_LANGUAGE'
 _CONFIG_LANGUAGE_MARKER_ENV = '_OLIVOS_LANGUAGE_FROM_CONFIG'
 _REQUEST_LANGUAGE = contextvars.ContextVar('olivos_request_language', default=None)
+_LANG_LOCK = threading.RLock()
+_INDEX_LOCK = threading.Lock()
+_REVERSE_INDEX_CACHE = {'sig': None, 'by_value': {}}
+
+
+def _get_reverse_index(default_lang, default_map):
+    sig = (default_lang, id(default_map), len(default_map))
+    cached = _REVERSE_INDEX_CACHE
+    if cached['sig'] == sig:
+        return cached['by_value']
+    with _INDEX_LOCK:
+        if _REVERSE_INDEX_CACHE['sig'] == sig:
+            return _REVERSE_INDEX_CACHE['by_value']
+        by_value = {}
+        for key, val in default_map.items():
+            by_value.setdefault(val, []).append(key)
+        _REVERSE_INDEX_CACHE['sig'] = sig
+        _REVERSE_INDEX_CACHE['by_value'] = by_value
+        return by_value
+
+
+def _lookup_default_key(src_word, prefix, default_lang, default_map):
+    keys = _get_reverse_index(default_lang, default_map).get(src_word)
+    if not keys:
+        return None
+    if type(prefix) is str:
+        for key in keys:
+            if key.startswith(prefix):
+                return key
+        return None
+    return keys[0]
 
 
 def normalize_language_tag(raw):
@@ -74,16 +105,17 @@ def get_external_env_language():
 
 def set_language(language, persist_env=True, from_config=False):
     '''切换当前进程语言；返回是否接受该语言。'''
-    if language not in OlivOS.L10NDataAPI.dictL10NSTR:
-        return False
-    OlivOS.L10NDataAPI.flagL10NSelection = language
-    if persist_env:
-        os.environ[LANGUAGE_ENV] = language
-        if from_config:
-            os.environ[_CONFIG_LANGUAGE_MARKER_ENV] = language
-        else:
-            os.environ.pop(_CONFIG_LANGUAGE_MARKER_ENV, None)
-    return True
+    with _LANG_LOCK:
+        if language not in OlivOS.L10NDataAPI.dictL10NSTR:
+            return False
+        OlivOS.L10NDataAPI.flagL10NSelection = language
+        if persist_env:
+            os.environ[LANGUAGE_ENV] = language
+            if from_config:
+                os.environ[_CONFIG_LANGUAGE_MARKER_ENV] = language
+            else:
+                os.environ.pop(_CONFIG_LANGUAGE_MARKER_ENV, None)
+        return True
 
 
 def raw_t(srcWord: str, language=None, prefix: 'str|None' = None):
@@ -93,11 +125,9 @@ def raw_t(srcWord: str, language=None, prefix: 'str|None' = None):
     if target not in OlivOS.L10NDataAPI.dictL10NSTR:
         target = flagL10NDefault
     default_map = OlivOS.L10NDataAPI.dictL10NSTR[flagL10NDefault]
-    for key, default_value in default_map.items():
-        if prefix is not None and not key.startswith(prefix):
-            continue
-        if srcWord == default_value:
-            return OlivOS.L10NDataAPI.dictL10NSTR[target].get(key, srcWord)
+    key = _lookup_default_key(srcWord, prefix, flagL10NDefault, default_map)
+    if key is not None:
+        return OlivOS.L10NDataAPI.dictL10NSTR[target].get(key, srcWord)
     return srcWord
 
 
@@ -116,32 +146,19 @@ def getTrans(srcWord: str, spec: list, prefix: 'str|None' = None):
 
 def getTransByL10N(srcWord: str, spec: list, L10N: str, prefix: 'str|None' = None):
     res = srcWord
-    dstWordKey = None
-    flagL10N = OlivOS.L10NDataAPI.flagL10NSelectionDefault
     flagL10NDefault = OlivOS.L10NDataAPI.flagL10NSelectionDefault
-    if L10N in OlivOS.L10NDataAPI.dictL10NSTR:
-        flagL10N = L10N
-    for key in OlivOS.L10NDataAPI.dictL10NSTR[flagL10NDefault]:
-        if (
-            (
-                (
-                    type(prefix) is str
-                    and key.startswith(prefix)
-                )
-                or type(prefix) is not str
-            )
-            and srcWord == OlivOS.L10NDataAPI.dictL10NSTR[flagL10NDefault][key]
-        ):
-            dstWordKey = key
-            break
+    flagL10N = L10N if L10N in OlivOS.L10NDataAPI.dictL10NSTR else flagL10NDefault
+    default_map = OlivOS.L10NDataAPI.dictL10NSTR[flagL10NDefault]
+    dstWordKey = _lookup_default_key(srcWord, prefix, flagL10NDefault, default_map)
     if (
         dstWordKey is not None
         and flagL10N in OlivOS.L10NDataAPI.dictL10NSTR
         and dstWordKey in OlivOS.L10NDataAPI.dictL10NSTR[flagL10N]
     ):
         res = OlivOS.L10NDataAPI.dictL10NSTR[flagL10N][dstWordKey]
-    res = formatSTR(res, spec)
-    return res
+    if not spec and '{' not in res:
+        return res
+    return formatSTR(res, spec)
 
 
 def getText(key: str, spec: list):
@@ -163,7 +180,7 @@ def getTextByL10N(key: str, spec: list, L10N: str):
 
 def formatSTR(value: str, spec: list):
     res = value
-    specRes = copy.deepcopy(spec)
+    specRes = list(spec)
     try:
         for i in range(OlivOS.L10NDataAPI.formatOffsetLimit):
             try:

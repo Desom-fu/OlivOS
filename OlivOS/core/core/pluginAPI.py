@@ -26,6 +26,7 @@ import logging
 import traceback
 import shutil
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from queue import Empty, Full
@@ -40,6 +41,7 @@ from OlivOS.core.core import API, accountAPI, opkAPI, tkBridgeAPI
 from OlivOS.core.core.pluginSchedule import PluginSchedule
 
 modelName = 'pluginAPI'
+_DEFAULT_TIME = time
 _SCHEDULE_OPERATIONS = {'restart_do': 'restart', 'plugin_stop': 'stop'}
 _MESSAGE_THREADS_LOCK = threading.Lock()
 
@@ -362,6 +364,8 @@ class shallow(API.Proc_templet):
         self._schedule = None
         self._schedule_lifecycle = None
         self._message_threads = set()
+        self._message_executor = None
+        self._active_message_tasks = 0
         self._account_nickname_running = False
 
     class rx_packet(object):
@@ -413,7 +417,10 @@ class shallow(API.Proc_templet):
         if platform.system() == 'Windows':
             self.Proc_data['main_tk'] = tkinter.Tk()
             self.Proc_data['main_tk'].withdraw()
-            self.Proc_data['main_tk'].iconbitmap('./resource/tmp_favoricon.ico')
+            try:
+                self.Proc_data['main_tk'].iconbitmap('./resource/tmp_favoricon.ico')
+            except Exception:
+                pass
             self._tk_bridge.start(self.Proc_data['main_tk'])
             if self.Proc_data.get('tk_bridge_plugins_ready') and not self.Proc_config['ready_for_restart']:
                 self._send_tk_bridge({'action': 'tk_bridge_status', 'data': self._tk_bridge.metadata()})
@@ -465,7 +472,7 @@ class shallow(API.Proc_templet):
         releaseDir('./data/files')
         releaseDir('./themes')
         if self.Proc_config['enable_gui']:
-            threading.Thread(target=self.__init_GUI).start()
+            threading.Thread(target=self.__init_GUI, daemon=True).start()
         # self.set_check_update()
         time.sleep(1)  # 此处延迟用于在终端第一次启动时等待终端初始化，避免日志丢失，后续需要用异步(控制包流程)方案替代
         self.database = (
@@ -487,68 +494,102 @@ class shallow(API.Proc_templet):
         self.Proc_data['restart_at_last'] = time.strftime('%Y-%m-%d %H:%M')
         rx_count = 0
         idle_check_at = 0.0
+        last_traffic_flush_at = 0.0
         qq_passive_cleanup_at = time.monotonic() + OlivOS.qqGuildv2Policy.qqPassivePoolCleanupInterval
-        while True:
-            rx_packet_data = None
-            instance_stopping = (self._schedule_lifecycle is not None and self._schedule_lifecycle[0] is not None
-                                 and self._schedule_lifecycle[0].get('instance_request'))
-            if not self.Proc_config['ready_for_restart'] and not instance_stopping:
-                try:
-                    rx_packet_data = self.Proc_info.rx_queue.get_nowait()
-                except Empty:
-                    pass
-            # 先处理已取到的生命周期指令，再允许待处理的定时事件进池。
-            if type(rx_packet_data) is API.Control.packet:
-                operation = _SCHEDULE_OPERATIONS.get(rx_packet_data.action)
-                if operation is not None:
-                    generation = getattr(rx_packet_data, 'schedule_generation', self.schedule_generation)
-                    if generation != self.schedule_generation:
-                        continue
-                    self._request_schedule_lifecycle(operation, rx_packet_data.key)
-                    if self._advance_schedule_lifecycle() == 'timeout':
-                        rx_count = 0
-                    continue
-            if self._advance_schedule_lifecycle() == 'timeout':
-                rx_count = 0
-            if time.monotonic() >= qq_passive_cleanup_at:
-                OlivOS.qqGuildv2SDK.prune_qq_passive_pool()
-                qq_passive_cleanup_at = time.monotonic() + OlivOS.qqGuildv2Policy.qqPassivePoolCleanupInterval
-            timer_work = self._schedule.dispatch()
-            if rx_packet_data is None:
-                OlivOS.statisticsAPI.flush_traffic()
-                if not timer_work:
-                    time.sleep(self.Proc_info.scan_interval)
-                if (
-                    self.Proc_config['enable_auto_restart']
-                    and (self.Proc_config['restart_at'] or self.Proc_config['restart_interval'] > 0)
-                ):
-                    now = time.monotonic()
-                    if now - idle_check_at >= 1.0:
-                        idle_check_at = now
-                        self._check_restart_schedule()
-                continue
-            if self.Proc_config['ready_for_restart']:
-                continue
-            if type(rx_packet_data) is API.Control.packet:
-                if rx_packet_data.action == 'send':
-                    webui_event = rx_packet_data.key.get('data', {}).get('webui')
-                    if webui_event or platform.system() != 'Windows' or not self.Proc_config['enable_gui']:
-                        self.run_plugin(rx_packet_data)
+        max_workers = max(8, min(64, (os.cpu_count() or 4) * 4))
+        self._message_executor = ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix='olivos-plugin-msg',
+        )
+        try:
+            while True:
+                rx_packet_data = None
+                instance_stopping = (self._schedule_lifecycle is not None and self._schedule_lifecycle[0] is not None
+                                     and self._schedule_lifecycle[0].get('instance_request'))
+                if not self.Proc_config['ready_for_restart'] and not instance_stopping:
+                    if time is _DEFAULT_TIME:
+                        wait_timeout = 0.01 if self._schedule_lifecycle is not None else min(
+                            0.05, max(0.01, float(self.Proc_info.scan_interval) * 20)
+                        )
+                        try:
+                            rx_packet_data = self.Proc_info.rx_queue.get(timeout=wait_timeout)
+                        except Empty:
+                            pass
                     else:
-                        self.menu_queue.append(rx_packet_data)
-            elif self.Proc_config['treading_mode'] == 'none':
-                self.run_plugin(rx_packet_data.sdk_event)
-            elif self.Proc_config['treading_mode'] == 'full':
-                thread = threading.Thread(target=self._run_message_callback, args=(rx_packet_data.sdk_event,))
-                with _MESSAGE_THREADS_LOCK:
-                    self._message_threads.add(thread)
-                thread.start()
-            if self.Proc_config['enable_auto_restart'] and self._schedule_lifecycle is None:
-                rx_count += 1
-                if rx_count == self.Proc_config['step_to_restart']:
-                    self.set_restart()
-                elif self.Proc_config['restart_at'] or self.Proc_config['restart_interval'] > 0:
-                    self._check_restart_schedule()
+                        try:
+                            rx_packet_data = self.Proc_info.rx_queue.get_nowait()
+                        except Empty:
+                            pass
+                # 先处理已取到的生命周期指令，再允许待处理的定时事件进池。
+                if type(rx_packet_data) is API.Control.packet:
+                    operation = _SCHEDULE_OPERATIONS.get(rx_packet_data.action)
+                    if operation is not None:
+                        generation = getattr(rx_packet_data, 'schedule_generation', self.schedule_generation)
+                        if generation != self.schedule_generation:
+                            continue
+                        self._request_schedule_lifecycle(operation, rx_packet_data.key)
+                        if self._advance_schedule_lifecycle() == 'timeout':
+                            rx_count = 0
+                        continue
+                if self._advance_schedule_lifecycle() == 'timeout':
+                    rx_count = 0
+                now = time.monotonic()
+                if now >= qq_passive_cleanup_at:
+                    OlivOS.qqGuildv2SDK.prune_qq_passive_pool()
+                    qq_passive_cleanup_at = now + OlivOS.qqGuildv2Policy.qqPassivePoolCleanupInterval
+                timer_work = self._schedule.dispatch()
+                if rx_packet_data is None:
+                    if now - last_traffic_flush_at >= 0.5:
+                        last_traffic_flush_at = now
+                        OlivOS.statisticsAPI.flush_traffic()
+                    if time is not _DEFAULT_TIME and not timer_work:
+                        time.sleep(self.Proc_info.scan_interval)
+                    elif (self.Proc_config['ready_for_restart'] or instance_stopping) and not timer_work:
+                        time.sleep(min(0.05, max(0.01, float(self.Proc_info.scan_interval) * 10)))
+                    if (
+                        self.Proc_config['enable_auto_restart']
+                        and (self.Proc_config['restart_at'] or self.Proc_config['restart_interval'] > 0)
+                    ):
+                        if now - idle_check_at >= 1.0:
+                            idle_check_at = now
+                            self._check_restart_schedule()
+                    continue
+                if self.Proc_config['ready_for_restart']:
+                    continue
+                if type(rx_packet_data) is API.Control.packet:
+                    if rx_packet_data.action == 'send':
+                        webui_event = rx_packet_data.key.get('data', {}).get('webui')
+                        if webui_event or platform.system() != 'Windows' or not self.Proc_config['enable_gui']:
+                            self.run_plugin(rx_packet_data)
+                        else:
+                            self.menu_queue.append(rx_packet_data)
+                elif self.Proc_config['treading_mode'] == 'none':
+                    self.run_plugin(rx_packet_data.sdk_event)
+                elif self.Proc_config['treading_mode'] == 'full':
+                    with _MESSAGE_THREADS_LOCK:
+                        self._active_message_tasks += 1
+                    try:
+                        self._message_executor.submit(self._run_message_callback, rx_packet_data.sdk_event)
+                    except Exception:
+                        with _MESSAGE_THREADS_LOCK:
+                            self._active_message_tasks = max(0, self._active_message_tasks - 1)
+                if self.Proc_config['enable_auto_restart'] and self._schedule_lifecycle is None:
+                    rx_count += 1
+                    if rx_count == self.Proc_config['step_to_restart']:
+                        self.set_restart()
+                    elif self.Proc_config['restart_at'] or self.Proc_config['restart_interval'] > 0:
+                        self._check_restart_schedule()
+        finally:
+            self._shutdown_message_executor()
+
+    def _shutdown_message_executor(self):
+        executor = getattr(self, '_message_executor', None)
+        self._message_executor = None
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False)
+            except Exception:
+                pass
 
     def _run_message_callback(self, event):
         try:
@@ -556,11 +597,12 @@ class shallow(API.Proc_templet):
         finally:
             with _MESSAGE_THREADS_LOCK:
                 self._message_threads.discard(threading.current_thread())
+                self._active_message_tasks = max(0, getattr(self, '_active_message_tasks', 0) - 1)
 
     def _messages_running(self):
         with _MESSAGE_THREADS_LOCK:
             self._message_threads = {thread for thread in self._message_threads if thread.is_alive()}
-            return bool(self._message_threads)
+            return bool(self._message_threads) or getattr(self, '_active_message_tasks', 0) > 0
 
     def _send_tk_bridge(self, data):
         self.sendControlEvent('send', {'target': {'type': 'webUI'}, 'data': data})
@@ -646,6 +688,14 @@ class shallow(API.Proc_templet):
                     self.log(3, OlivOS.L10NAPI.t('Tk bridge cleanup is not confirmed yet; closing the plugin loader'))
             if not request.get('instance_request'):
                 self.run_plugin_func(None, 'save')
+            main_tk = self.Proc_data.get('main_tk')
+            if main_tk is not None:
+                self.Proc_data['main_tk'] = None
+                try:
+                    main_tk.after(0, main_tk.quit)
+                except Exception:
+                    pass
+            self._shutdown_message_executor()
             self.database.stop()
         except Exception:
             if not request.get('instance_request'):
@@ -736,7 +786,7 @@ class shallow(API.Proc_templet):
                 if (
                     type(packet.key) is dict
                     and 'data' in packet.key
-                    and type(packet.key['data'])
+                    and type(packet.key['data']) is dict
                     and 'action' in packet.key['data']
                 ):
                     if 'account_update' == packet.key['data']['action']:
@@ -803,11 +853,18 @@ class shallow(API.Proc_templet):
         self.log(2, OlivOS.L10NAPI.t('OlivOS plugin shallow [{0}] call restart', self.Proc_name, prefix=modelName))
         packet = API.Control.packet('restart_do', self.Proc_name)
         packet.schedule_generation = self.schedule_generation
-        self.Proc_info.rx_queue.put(packet, block=False)
+        try:
+            self.Proc_info.rx_queue.put(packet, block=False)
+        except Full:
+            pass
 
     def set_check_update(self):
         self.log(2, OlivOS.L10NAPI.t('OlivOS plugin shallow [{0}] call check update', self.Proc_name, prefix=modelName))
-        self.Proc_info.control_queue.put(API.Control.packet('update_check', {}), block=False)
+        if self.Proc_info.control_queue is not None:
+            try:
+                self.Proc_info.control_queue.put(API.Control.packet('update_check', {}), block=False)
+            except Full:
+                pass
 
     def get_plugin_list(self):
         """获取插件列表
@@ -854,7 +911,7 @@ class shallow(API.Proc_templet):
             platform = plugin_event.platform
             # QQ V2 入站标记为 default；同时支持插件按实际账号模式订阅。
             models = ('all', platform['model'])
-            if platform['sdk'] == 'qqGuildv2_link':
+            if platform['sdk'] == 'qqGuildv2_link' and plugin_event.bot_info is not None:
                 models += (plugin_event.bot_info.platform['model'],)
             for plugin_models_index_this in self.plugin_models_call_list:
                 # 同一条 support 必须同时满足三项条件，不能跨声明拼出一次匹配。
@@ -885,11 +942,12 @@ class shallow(API.Proc_templet):
                     plugin_event.get_Event_on_Plugin()
                     self.plugin_event_router(plugin_event, self.plugin_models_dict[plugin_models_index_this]['model'],
                                              plugin_models_index_this)
-                    self.log(0, OlivOS.L10NAPI.t(
-                                    'event [{0}] call plugin [{1}] done',
-                                    str(plugin_event.plugin_info['func_type']),
-                                    self.plugin_models_dict[plugin_models_index_this]['name'],
-                                    prefix=modelName))
+                    if self.Proc_config.get('debug_mode'):
+                        self.log(0, OlivOS.L10NAPI.t(
+                                        'event [{0}] call plugin [{1}] done',
+                                        str(plugin_event.plugin_info['func_type']),
+                                        self.plugin_models_dict[plugin_models_index_this]['name'],
+                                        prefix=modelName))
                 if plugin_event.blocked:
                     self.log(2, OlivOS.L10NAPI.t(
                                     'event [{0}] call blocked by plugin [{1}]',
@@ -1233,13 +1291,16 @@ class shallow(API.Proc_templet):
 
     def sendControlEvent(self, action, data):
         if self.Proc_info.control_queue is not None:
-            self.Proc_info.control_queue.put(
-                API.Control.packet(
-                    action,
-                    data
-                ),
-                block=False
-            )
+            try:
+                self.Proc_info.control_queue.put(
+                    API.Control.packet(
+                        action,
+                        data
+                    ),
+                    block=False
+                )
+            except Full:
+                pass
 
     def find_plugins_recursive(self, base_path, current_path='', depth=0, max_depth=10):
         """

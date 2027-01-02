@@ -23,8 +23,10 @@ import queue
 import re
 import sys
 import tempfile
+import threading
 import time
 import traceback
+import weakref
 from pathlib import Path
 
 import OlivOS
@@ -35,9 +37,38 @@ modelName = 'diagnoseAPI'
 logfile_dir = './logfile'
 logfile_file = 'OlivOS_logfile_%s.log'
 logfile_file_unity = 'OlivOS_logfile_unity.log'
+logfile_max_bytes = 20 * 1024 * 1024
+logfile_backup_count = 5
+logfile_retention_days = 30
+logfile_max_buffer_bytes = 4 * 1024 * 1024
 log_display_file = 'conf/log_display.json'
 log_display_modes = ('op', 'cq')
 log_code_pattern = re.compile(r'\[(?:OP|CQ):([^\]\r\n]*)\]')
+_SECRET_HINTS = ('token', 'secret', 'bearer', 'authorization', 'password', 'passwd', 'api_key', 'app_secret')
+_SECRET_REDACT_RE = re.compile(
+    r'(\b(?:Authorization\s*:\s*)?(?:Bearer|QQBot|Bot|Token)\s+)([^\s"\',}&;]+)|'
+    r'(\b(?:access_token|client_secret|clientSecret|app_secret|api_key|password|passwd|authorization)\b'
+    r'\s*[:=]\s*["\']?)([^\s"\',}&;]+)',
+    re.I,
+)
+_LOGGER_STOP_LOCK = threading.Lock()
+_LOGGER_STOP_EVENTS = weakref.WeakKeyDictionary()
+_ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+
+
+def redact_sensitive_text(text):
+    if not isinstance(text, str) or not text:
+        return text
+    lower = text.lower()
+    if not any(hint in lower for hint in _SECRET_HINTS):
+        return text
+
+    def _mask(match):
+        if match.group(1) is not None:
+            return match.group(1) + '***'
+        return match.group(3) + '***'
+
+    return _SECRET_REDACT_RE.sub(_mask, text)
 
 
 def load_log_display_mode(root='.'):
@@ -113,8 +144,7 @@ dict_ctype = {
 
 
 def releaseDir(dir_path):
-    if not os.path.exists(dir_path):
-        os.makedirs(dir_path)
+    os.makedirs(dir_path, exist_ok=True)
 
 
 def safe_text(value):
@@ -226,9 +256,11 @@ class logger(API.Proc_templet):
             }
         }
         self.Proc_data['extend_data'] = {
-            'std_out_handle': None
+            'std_out_handle': None,
+            'vt_enabled': False,
         }
         self.Proc_config['logger_vis_level'] = logger_vis_level
+        self.Proc_config['logger_ui_vis_level'] = None
         self.Proc_config['segment_type'] = {
             'default': ['[', ']'],
             'callback': ['<', '>']
@@ -237,9 +269,17 @@ class logger(API.Proc_templet):
         self.Proc_data['logfile_count'] = self.Proc_config['logfile_count']
         self.Proc_config['logfile_count_out'] = 5000
         self.Proc_data['logfile_count_out'] = self.Proc_config['logfile_count_out']
+        self.Proc_config['logfile_flush_interval'] = 2.0
+        self.Proc_config['logfile_max_bytes'] = logfile_max_bytes
+        self.Proc_config['logfile_backup_count'] = logfile_backup_count
+        self.Proc_config['logfile_retention_days'] = logfile_retention_days
         self.Proc_data['data_tmp'] = {
-            'logfile': ''
+            'logfile': '',
+            'logfile_lines': [],
+            'logfile_bytes': 0,
         }
+        self.Proc_data['last_prune_day'] = None
+        self.Proc_data['sink_error_last_at'] = 0.0
 
     class log_packet(dict):
         def __init__(self, log_level, log_message, log_time, log_segment=None):
@@ -251,45 +291,67 @@ class logger(API.Proc_templet):
             self['log_segment'] = log_segment
 
     def run(self):
+        stop_event = threading.Event()
+        with _LOGGER_STOP_LOCK:
+            _LOGGER_STOP_EVENTS[self] = stop_event
         releaseDir(logfile_dir)
         self.log_output_shader_init()
         self.log(2, OlivOS.L10NAPI.t('Welcome to OlivOS {0}', OlivOS.infoAPI.OlivOS_Version_Short, prefix=modelName))
         with open('%s/%s' % (logfile_dir, logfile_file_unity), 'w', encoding='utf-8'):
             pass
         self.log(2, OlivOS.L10NAPI.t('OlivOS diagnose logger [{0}] is running', self.Proc_name, prefix=modelName))
-        flag_need_refresh = False
-        while True:
-            if self.Proc_data['logfile_count_out'] >= 0:
-                self.Proc_data['logfile_count_out'] -= 1
-            if self.Proc_data['logfile_count_out'] == 0:
-                flag_need_refresh = True
-            if self.Proc_info.rx_queue.empty():
-                time.sleep(self.Proc_info.scan_interval)
-                continue
-            else:
+        flush_interval = max(0.2, float(self.Proc_config.get('logfile_flush_interval', 2.0)))
+        last_flush = time.monotonic()
+        try:
+            while not stop_event.is_set():
+                now = time.monotonic()
+                remaining = max(0.05, min(0.5, flush_interval - (now - last_flush)))
                 try:
-                    packet_this = self.Proc_info.rx_queue.get(block=False)
-                except Exception:
+                    packet_this = self.Proc_info.rx_queue.get(timeout=remaining)
+                except queue.Empty:
+                    if time.monotonic() - last_flush >= flush_interval:
+                        self.save_logfile()
+                        last_flush = time.monotonic()
                     continue
+                except (EOFError, OSError, ValueError):
+                    break
+                except Exception:
+                    self.report_sink_error()
+                    continue
+                flag_need_refresh = (time.monotonic() - last_flush >= flush_interval)
                 try:
                     self.log_output(packet_this, flag_need_refresh)
                 except Exception:
                     # 单条日志出错不能终结日志线程：否则此后所有日志静默消失，只剩「控制台停在某一行」。
                     self.report_sink_error()
-            if flag_need_refresh:
+                if flag_need_refresh:
+                    self.save_logfile()
+                    last_flush = time.monotonic()
+        finally:
+            try:
                 self.save_logfile()
-                flag_need_refresh = False
-                self.Proc_data['logfile_count_out'] = self.Proc_config['logfile_count_out']
+            except Exception:
+                self.report_sink_error()
+            with _LOGGER_STOP_LOCK:
+                _LOGGER_STOP_EVENTS.pop(self, None)
+
+    def on_terminate(self):
+        with _LOGGER_STOP_LOCK:
+            stop_event = _LOGGER_STOP_EVENTS.get(self)
+        if stop_event is not None:
+            stop_event.set()
+        try:
+            self.save_logfile()
+        except Exception:
+            pass
 
     def report_sink_error(self):
-        '''日志通道自身出错时的兜底
-
-        此类异常没法再走日志队列，只能写一次 stderr 留痕，
-        并用标记避免同一条故障反复刷屏。
-        '''
-        if self.Proc_data.get('sink_error_reported'):
+        '''日志通道自身出错时的兜底（带 60s 退避节流，避免刷屏也避免永久静音）。'''
+        now = time.monotonic()
+        last_at = float(self.Proc_data.get('sink_error_last_at', 0.0) or 0.0)
+        if last_at > 0.0 and now - last_at < 60.0:
             return
-        self.Proc_data['sink_error_reported'] = True
+        self.Proc_data['sink_error_last_at'] = now
         try:
             sys.stderr.write(traceback.format_exc())
         except Exception:
@@ -317,18 +379,81 @@ class logger(API.Proc_templet):
             # 其余异常说明队列本身有问题，留一次痕迹，别让日志静默消失
             self.report_sink_error()
 
-    def save_logfile(self):
-        if self.Proc_data['data_tmp']['logfile'] == '':
+    def _rotate_if_needed(self, target_path, pending_len):
+        max_bytes = int(self.Proc_config.get('logfile_max_bytes', logfile_max_bytes) or 0)
+        backup_count = int(self.Proc_config.get('logfile_backup_count', logfile_backup_count) or 0)
+        if max_bytes <= 0 or backup_count <= 0:
             return
-        file_name = logfile_file % str(time.strftime('%Y-%m-%d', time.localtime()))
+        try:
+            if not os.path.exists(target_path):
+                return
+            if os.path.getsize(target_path) + pending_len <= max_bytes:
+                return
+            for idx in range(backup_count, 0, -1):
+                src = target_path if idx == 1 else '%s.%d' % (target_path, idx - 1)
+                dst = '%s.%d' % (target_path, idx)
+                if os.path.exists(src):
+                    os.replace(src, dst)
+        except OSError:
+            pass
+
+    def _prune_old_daily_logs(self, today_str):
+        if self.Proc_data.get('last_prune_day') == today_str:
+            return
+        self.Proc_data['last_prune_day'] = today_str
+        retention_days = int(self.Proc_config.get('logfile_retention_days', logfile_retention_days) or 0)
+        if retention_days <= 0:
+            return
+        cutoff = time.time() - retention_days * 86400
+        try:
+            for name in os.listdir(logfile_dir):
+                if not name.startswith('OlivOS_logfile_') or name == logfile_file_unity:
+                    continue
+                if not (name.endswith('.log') or '.log.' in name):
+                    continue
+                full_path = os.path.join(logfile_dir, name)
+                try:
+                    if os.path.isfile(full_path) and os.path.getmtime(full_path) < cutoff:
+                        os.unlink(full_path)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def save_logfile(self):
+        lines = self.Proc_data['data_tmp'].get('logfile_lines')
+        legacy_text = self.Proc_data['data_tmp'].get('logfile', '')
+        if not lines and not legacy_text:
+            return
+        payload = (legacy_text + ''.join(lines)) if lines else legacy_text
+        if not payload:
+            return
+        today_str = str(time.strftime('%Y-%m-%d', time.localtime()))
+        file_name = logfile_file % today_str
+        payload_bytes = len(payload.encode('utf-8', errors='replace'))
+        any_succeeded = False
         for file_name_this in (file_name, logfile_file_unity):
+            target_path = os.path.join(logfile_dir, file_name_this)
             try:
-                with open('%s/%s' % (logfile_dir, file_name_this), 'a+', encoding='utf-8') as logfile_f:
-                    logfile_f.write(self.Proc_data['data_tmp']['logfile'])
+                releaseDir(logfile_dir)
+                self._rotate_if_needed(target_path, payload_bytes)
+                with open(target_path, 'a+', encoding='utf-8') as logfile_f:
+                    logfile_f.write(payload)
+                any_succeeded = True
             except (OSError, ValueError):
                 # 磁盘满、文件被占用时不能让日志线程跟着退出
                 self.report_sink_error()
-        self.Proc_data['data_tmp']['logfile'] = ''
+        if any_succeeded:
+            self.Proc_data['data_tmp']['logfile'] = ''
+            self.Proc_data['data_tmp']['logfile_lines'] = []
+            self.Proc_data['data_tmp']['logfile_bytes'] = 0
+            self._prune_old_daily_logs(today_str)
+        elif payload_bytes > logfile_max_buffer_bytes:
+            # 磁盘持续不可写时截断最旧缓冲防止 OOM
+            trimmed = payload[-logfile_max_buffer_bytes // 2:]
+            self.Proc_data['data_tmp']['logfile'] = trimmed
+            self.Proc_data['data_tmp']['logfile_lines'] = []
+            self.Proc_data['data_tmp']['logfile_bytes'] = len(trimmed.encode('utf-8', errors='replace'))
 
     def log_output_shader_key(self, key=None):
         keylist = key
@@ -362,19 +487,42 @@ class logger(API.Proc_templet):
         elif type(self.Proc_config['logger_mode']) is list:
             tmp_logger_mode_list = self.Proc_config['logger_mode']
         if 'console_color' in tmp_logger_mode_list and platform.system() == 'Windows':
-            self.Proc_data['extend_data']['std_out_handle'] = ctypes.windll.kernel32.GetStdHandle(
-                dict_ctype['STD_HANDLE']['STD_OUTPUT_HANDLE'])
-            if self.Proc_data['extend_data']['std_out_handle'] is not None:
-                ctypes.windll.kernel32.SetConsoleTextAttribute(
-                    self.Proc_data['extend_data']['std_out_handle'],
-                    self.Proc_config['color_dict']['shader_win'][
-                        'default'
-                    ] | self.Proc_config['color_dict']['color_win'][
-                        'WHITE'
-                    ] << self.Proc_config['color_dict']['type_win'][
-                        'front'
-                    ]
-                )
+            try:
+                kernel32 = ctypes.windll.kernel32
+                kernel32.GetStdHandle.argtypes = [ctypes.c_long]
+                kernel32.GetStdHandle.restype = ctypes.c_void_p
+                kernel32.SetConsoleTextAttribute.argtypes = [ctypes.c_void_p, ctypes.c_ushort]
+                kernel32.SetConsoleTextAttribute.restype = ctypes.c_int
+                handle = kernel32.GetStdHandle(dict_ctype['STD_HANDLE']['STD_OUTPUT_HANDLE'])
+                invalid_handle = ctypes.c_void_p(-1).value
+                if handle and handle != invalid_handle:
+                    self.Proc_data['extend_data']['std_out_handle'] = handle
+                    # 优先尝试开启 Win10+ VT100 模式，用单次 ANSI 输出替代每行两次 SetConsoleTextAttribute 系统调用
+                    vt_enabled = False
+                    try:
+                        mode = ctypes.c_ulong()
+                        kernel32.GetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+                        kernel32.GetConsoleMode.restype = ctypes.c_int
+                        kernel32.SetConsoleMode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+                        kernel32.SetConsoleMode.restype = ctypes.c_int
+                        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                            if mode.value & _ENABLE_VIRTUAL_TERMINAL_PROCESSING:
+                                vt_enabled = True
+                            elif kernel32.SetConsoleMode(handle, mode.value | _ENABLE_VIRTUAL_TERMINAL_PROCESSING):
+                                vt_enabled = True
+                    except Exception:
+                        vt_enabled = False
+                    self.Proc_data['extend_data']['vt_enabled'] = vt_enabled
+                    if not vt_enabled:
+                        kernel32.SetConsoleTextAttribute(
+                            handle,
+                            self.Proc_config['color_dict']['shader_win']['default']
+                            | self.Proc_config['color_dict']['color_win']['WHITE']
+                            << self.Proc_config['color_dict']['type_win']['front']
+                        )
+            except Exception:
+                self.Proc_data['extend_data']['std_out_handle'] = None
+                self.Proc_data['extend_data']['vt_enabled'] = False
 
     def log_output_shader(self, log_output_str, log_packet_this):
         tmp_color = 'WHITE'
@@ -391,27 +539,31 @@ class logger(API.Proc_templet):
                 )
             if log_packet_this['log_level'] in self.Proc_config['color_dict']['mapping']['shader']:
                 tmp_shader = self.Proc_config['color_dict']['mapping']['shader'][log_packet_this['log_level']]
-        if platform.system() == 'Windows':
-            if flag_have_color and self.Proc_data['extend_data']['std_out_handle'] is not None:
+        use_win_api = (
+            platform.system() == 'Windows'
+            and not self.Proc_data['extend_data'].get('vt_enabled', False)
+        )
+        if use_win_api:
+            handle = self.Proc_data['extend_data'].get('std_out_handle')
+            if flag_have_color and handle:
                 ctypes.windll.kernel32.SetConsoleTextAttribute(
-                    self.Proc_data['extend_data']['std_out_handle'],
+                    handle,
                     (
                         self.Proc_config['color_dict']['shader_win'][tmp_shader]
                         | self.Proc_config['color_dict']['color_win'][tmp_color]
                         << self.Proc_config['color_dict']['type_win']['front']
                     )
                 )
-            self.log_output_print(log_output_str)
-            ctypes.windll.kernel32.SetConsoleTextAttribute(
-                self.Proc_data['extend_data']['std_out_handle'],
-                self.Proc_config['color_dict']['shader_win'][
-                    tmp_shader
-                ] | self.Proc_config['color_dict']['color_win'][
-                    'WHITE'
-                ] << self.Proc_config['color_dict']['type_win'][
-                    'front'
-                ]
-            )
+            try:
+                self.log_output_print(log_output_str)
+            finally:
+                if flag_have_color and handle:
+                    ctypes.windll.kernel32.SetConsoleTextAttribute(
+                        handle,
+                        self.Proc_config['color_dict']['shader_win']['default']
+                        | self.Proc_config['color_dict']['color_win']['WHITE']
+                        << self.Proc_config['color_dict']['type_win']['front']
+                    )
         elif flag_have_color:
             log_output_str = '%s%s%s' % (
                 self.log_output_shader_key([
@@ -446,30 +598,36 @@ class logger(API.Proc_templet):
 
     def log_output(self, log_packet_this, flag_need_refresh_out=False):
         tmp_logger_mode_list = []
+        if type(self.Proc_config['logger_mode']) is str:
+            tmp_logger_mode_list = [self.Proc_config['logger_mode']]
+        elif type(self.Proc_config['logger_mode']) is list:
+            tmp_logger_mode_list = self.Proc_config['logger_mode']
         flag_need_refresh = False
         try:
-            log_packet_this['log_message'] = safe_text(log_packet_this['log_message'])
+            log_packet_this['log_message'] = redact_sensitive_text(safe_text(log_packet_this['log_message']))
             log_packet_this['log_segment'] = [
                 (safe_text(segment_mark), segment_type)
                 for segment_mark, segment_type in log_packet_this['log_segment']
             ]
         except Exception:
             pass
+        formatted_body = None
         if log_packet_this['log_level'] in self.Proc_config['logger_vis_level']:
             self.Proc_data['logfile_count'] -= 1
             if self.Proc_data['logfile_count'] <= 0 or flag_need_refresh_out:
                 self.Proc_data['logfile_count'] = self.Proc_config['logfile_count']
                 flag_need_refresh = True
-            if type(self.Proc_config['logger_mode']) is str:
-                tmp_logger_mode_list = [self.Proc_config['logger_mode']]
-            elif type(self.Proc_config['logger_mode']) is list:
-                tmp_logger_mode_list = self.Proc_config['logger_mode']
-            log_output_str = self.__format_log_output(log_packet_this)
+            formatted_body = self.__get_log_message(log_packet_this)
+            log_output_str = self.__format_log_output(log_packet_this, formatted_body)
             # 文件通道优先落盘：控制台被 QuickEdit 选区阻塞（conhost 会挂住写入）时，
             # 日志文件不能跟着一起停写——这正是「日志莫名断流」的成因之一。
             if 'logfile' in tmp_logger_mode_list:
-                self.Proc_data['data_tmp']['logfile'] += '%s\n' % log_output_str
-                if flag_need_refresh:
+                line_with_nl = '%s\n' % log_output_str
+                self.Proc_data['data_tmp'].setdefault('logfile_lines', []).append(line_with_nl)
+                self.Proc_data['data_tmp']['logfile_bytes'] = (
+                    self.Proc_data['data_tmp'].get('logfile_bytes', 0) + len(line_with_nl)
+                )
+                if flag_need_refresh or self.Proc_data['data_tmp']['logfile_bytes'] >= 65536:
                     self.save_logfile()
             for tmp_logger_mode_list_this in tmp_logger_mode_list:
                 if tmp_logger_mode_list_this not in ['console', 'console_color']:
@@ -482,9 +640,14 @@ class logger(API.Proc_templet):
                 except Exception:
                     # 控制台通道异常（句柄失效、编码问题）不能影响 logfile 与 GUI 通道
                     self.report_sink_error()
+        ui_vis_level = self.Proc_config.get('logger_ui_vis_level')
+        if ui_vis_level is not None and log_packet_this['log_level'] not in ui_vis_level:
+            return
         for mode, target in [('native', 'nativeWinUI'), ('web', 'webUI')]:
-            if mode not in self.Proc_config['logger_mode']:
+            if mode not in tmp_logger_mode_list:
                 continue
+            if formatted_body is None:
+                formatted_body = self.__get_log_message(log_packet_this)
             self.__sendControlEventSend(
                 'send', {
                     'target': {
@@ -495,42 +658,51 @@ class logger(API.Proc_templet):
                         'event': 'log',
                         'data': {
                             'data': log_packet_this,
-                            'str': self.__get_log_message(log_packet_this)
+                            'str': formatted_body
                         }
                     }
                 }
             )
 
-    def __format_log_output(self, log_packet_this):
-        log_output_str = '[' + str(
-            datetime.datetime.fromtimestamp(int(log_packet_this['log_time']))) + '] - '
-        log_output_str += '[' + self.Proc_config['level_dict'][log_packet_this['log_level']] + ']' + ' - '
-        log_output_str += self.__get_log_message(log_packet_this)
-        return log_output_str
+    def __format_log_output(self, log_packet_this, formatted_body=None):
+        body = self.__get_log_message(log_packet_this) if formatted_body is None else formatted_body
+        level_label = self.Proc_config['level_dict'].get(
+            log_packet_this['log_level'], str(log_packet_this['log_level'])
+        )
+        return '[%s] - [%s] - %s' % (
+            datetime.datetime.fromtimestamp(int(log_packet_this['log_time'])),
+            level_label,
+            body,
+        )
 
     def __get_log_message(self, log_packet_this):
-        log_output_str_1 = ''
+        parts = []
         segment_type_config = self.Proc_config['segment_type']
+        default_brackets = segment_type_config['default']
         for segment_this in log_packet_this['log_segment']:
             (segment_this_mark, segment_this_type) = segment_this
             # 未注册的段类型（如插件自造的 'fallback'）不能打断日志线程：
             # 回退到 default 的括号样式，同时保留原始标记便于排查。
             segment_prefix, segment_suffix = segment_type_config.get(
                 segment_this_type,
-                segment_type_config['default']
+                default_brackets
             )
-            log_output_str_1 += segment_prefix
-            log_output_str_1 += safe_text(segment_this_mark)
-            log_output_str_1 += segment_suffix + ' - '
-        log_output_str_1 += safe_text(log_packet_this['log_message'])
-        return log_output_str_1
+            parts.append(segment_prefix)
+            parts.append(safe_text(segment_this_mark))
+            parts.append(segment_suffix)
+            parts.append(' - ')
+        parts.append(safe_text(log_packet_this['log_message']))
+        return ''.join(parts)
 
     def __sendControlEventSend(self, action, data):
         if self.Proc_info.control_queue is not None:
-            self.Proc_info.control_queue.put(
-                API.Control.packet(
-                    action,
-                    data
-                ),
-                block=False
-            )
+            try:
+                self.Proc_info.control_queue.put(
+                    API.Control.packet(
+                        action,
+                        data
+                    ),
+                    block=False
+                )
+            except queue.Full:
+                pass

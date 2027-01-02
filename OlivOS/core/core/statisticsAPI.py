@@ -53,7 +53,12 @@ ROLLUP_WINDOW_SECONDS = max(
 )
 ROLLUP_INTERVAL_SECONDS = 60.0
 ROLLUP_CAPACITY = int(math.ceil(ROLLUP_WINDOW_SECONDS / ROLLUP_INTERVAL_SECONDS)) + 1
-NETWORK_CONNECTION_REFRESH_SECONDS = 5.0
+NETWORK_CONNECTION_REFRESH_SECONDS = 20.0
+DISK_USAGE_REFRESH_SECONDS = 30.0
+PROCESS_TREE_REFRESH_SECONDS = 3.0
+IDLE_VIEWER_TIMEOUT_SECONDS = 30.0
+IDLE_SCAN_INTERVAL_SECONDS = 5.0
+MIN_SCAN_INTERVAL_SECONDS = 0.5
 NETWORK_INTERFACE_LIMIT = 16
 PERFORMANCE_HISTORY_KEYS = (
     'cpu_percent', 'load_1', 'memory_percent', 'swap_percent', 'swap_in_bps',
@@ -191,7 +196,7 @@ def _system_metadata():
 
 
 def _masked_cmdline(parts, limit=PROCESS_CMDLINE_LIMIT):
-    # 命令行可能带令牌或密码，展示前屏蔽疑似敏感参数及其后一项。
+    # 命令行可能带令牌或密码，展示前屏蔽疑似敏感参数及其后一项（支持 --key=<val> 与 --key <val>）。
     if isinstance(parts, str):
         parts = [parts]
     masked = []
@@ -202,8 +207,8 @@ def _masked_cmdline(parts, limit=PROCESS_CMDLINE_LIMIT):
             masked.append('********')
             mask_next = False
             continue
-        if SECRET_ARGUMENT.search(text):
-            key, separator, _ = text.partition('=')
+        key, separator, _ = text.partition('=')
+        if SECRET_ARGUMENT.search(key):
             if separator:
                 masked.append(key + '=********')
             else:
@@ -865,9 +870,10 @@ class server(API.Proc_templet):
         self.traffic_history_size = max(2, _non_negative_int(
             traffic_history_size, DEFAULT_TRAFFIC_HISTORY_SIZE
         ))
-        self.scan_interval = max(0.1, _non_negative_float(
+        self.scan_interval = max(MIN_SCAN_INTERVAL_SECONDS, _non_negative_float(
             scan_interval, 1.0
         ))
+        self.Proc_info.scan_interval = self.scan_interval
         self.performance_history = deque(maxlen=self.history_size)
         self.traffic_history = deque(maxlen=self.traffic_history_size)
         self.performance_long_history = deque(maxlen=max(
@@ -899,6 +905,11 @@ class server(API.Proc_templet):
         self._last_network_connections_at = None
         self._network_connection_count = None
         self._network_tcp_states = None
+        self._last_disk_usage_at = None
+        self._cached_disk_usage = None
+        self._last_process_sample_at = None
+        self._cached_process_metrics = None
+        self._last_viewer_at = time.monotonic()
         self._memory_io = _WindowsMemoryIO()
         self.system_info = _system_metadata()
         self._last_process_cpu_at = None
@@ -1164,7 +1175,8 @@ class server(API.Proc_templet):
                     row.update(self._linux_thread_detail(pid, row['id'], boot_time))
                 detail['threads_truncated'] = len(detail['threads']) > PROCESS_THREAD_DETAIL_LIMIT
             elif platform.system() == 'Windows':
-                _windows_thread_details(pid, detail['threads'], python_names)
+                _windows_thread_details(pid, detail['threads'][:PROCESS_THREAD_DETAIL_LIMIT], python_names)
+                detail['threads_truncated'] = len(detail['threads']) > PROCESS_THREAD_DETAIL_LIMIT
         else:
             num_threads = getattr(proc, 'num_threads', None)
             if callable(num_threads):
@@ -1192,6 +1204,7 @@ class server(API.Proc_templet):
         return detail
 
     def process_tree_snapshot(self, now=None):
+        self._last_viewer_at = time.monotonic()
         # 进程树只在 WebUI 打开“进程”标签时按需读取，避免每秒深挖线程明细。
         root, processes = self._process_tree()
         if root is None or not processes:
@@ -1324,6 +1337,7 @@ class server(API.Proc_templet):
         raise AttributeError('connections unavailable')
 
     def process_detail_snapshot(self, pid, create_time=None):
+        self._last_viewer_at = time.monotonic()
         # 文件、连接、完整内存与映射只在用户主动展开时读取，并限制返回条目数。
         pid = _non_negative_int(pid, -1)
         root, processes = self._process_tree()
@@ -1569,9 +1583,23 @@ class server(API.Proc_templet):
         load = self._safe(load_func, None) if callable(load_func) else None
         memory = self._safe(psutil.virtual_memory)
         swap = self._safe(psutil.swap_memory)
-        disk_usage = self._disk_usage_metrics()
+        if (
+            self._cached_disk_usage is None
+            or self._last_disk_usage_at is None
+            or now - self._last_disk_usage_at >= DISK_USAGE_REFRESH_SECONDS
+        ):
+            self._cached_disk_usage = self._disk_usage_metrics()
+            self._last_disk_usage_at = now
+        disk_usage = self._cached_disk_usage
         io = self._sample_io(now, swap)
-        process = self._process_tree_metrics()
+        if (
+            self._cached_process_metrics is None
+            or self._last_process_sample_at is None
+            or now - self._last_process_sample_at >= PROCESS_TREE_REFRESH_SECONDS
+        ):
+            self._cached_process_metrics = self._process_tree_metrics(now=now)
+            self._last_process_sample_at = now
+        process = self._cached_process_metrics
         load_1 = load_5 = load_15 = None
         if load is not None and len(load) >= 3:
             load_1, load_5, load_15 = (_round(load[0]), _round(load[1]), _round(load[2]))
@@ -1839,13 +1867,15 @@ class server(API.Proc_templet):
         current = math.floor(now_wall / width)
         return (current - capacity + 1) * width
 
-    def _performance_window(self, name, now_wall, rollup_source=None):
+    def _performance_window(self, name, now_wall, rollup_source=None, raw_source=None):
         config = WINDOW_CONFIG[name]
         seconds = config['seconds']
         capacity = config['points']
         width = seconds / float(capacity)
         start = self._window_start(now_wall, width, capacity)
-        source = rollup_source if config['rollup'] else self.performance_long_history
+        source = rollup_source if config['rollup'] else (
+            raw_source if raw_source is not None else self.performance_long_history
+        )
         groups = self._window_groups(
             source, start, width, capacity
         )
@@ -1927,82 +1957,94 @@ class server(API.Proc_templet):
         return result
 
     def snapshot(self, include_windows=False):
+        self._last_viewer_at = time.monotonic()
         try:
             with self.lock:
                 if self._last_sample is None:
                     return unavailable_snapshot('statistics_warming_up')
-                performance = copy.deepcopy(self._last_sample)
-                performance['history'] = {
-                    'interval': _non_negative_float(self.Proc_info.scan_interval, 1.0),
-                    'capacity': self.history_size,
-                    'timestamps': self._history_series('ts'),
-                    'cpu_percent': self._history_series('cpu_percent'),
-                    'load_1': self._history_series('load_1'),
-                    'memory_percent': self._history_series('memory_percent'),
-                    'swap_percent': self._history_series('swap_percent'),
-                    'swap_in_bps': self._history_series('swap_in_bps'),
-                    'swap_out_bps': self._history_series('swap_out_bps'),
-                    'disk_percent': self._history_series('disk_percent'),
-                    'disk_read_bps': self._history_series('disk_read_bps'),
-                    'disk_write_bps': self._history_series('disk_write_bps'),
-                    'network_recv_bps': self._history_series('network_recv_bps'),
-                    'network_sent_bps': self._history_series('network_sent_bps'),
-                    'process_count': self._history_series('process_count'),
-                    'process_rss': self._history_series('process_rss'),
-                    'process_cpu_percent': self._history_series('process_cpu_percent'),
-                    'process_threads': self._history_series('process_threads'),
-                    'process_handles': self._history_series('process_handles'),
-                }
-                performance['sampling'] = {
-                    'interval': _non_negative_float(self.Proc_info.scan_interval, 1.0),
-                    'history_capacity': self.history_size,
-                    'long_history_capacity': self.performance_long_history.maxlen,
-                    'rollup_interval': ROLLUP_INTERVAL_SECONDS,
-                    'rollup_capacity': self.performance_rollup_history.maxlen,
-                    'last_sampled_at': self._last_sample_at,
-                }
-                now_wall = time.time()
-                history = [dict(item) for item in self.traffic_history]
+                last_sample = self._last_sample
+                last_sample_at = self._last_sample_at
+                perf_history = list(self.performance_history)
+                perf_long_history = list(self.performance_long_history) if include_windows else None
+                perf_rollup_source = self._performance_rollup_source_locked() if include_windows else None
+                traffic_history = [dict(item) for item in self.traffic_history]
+                traffic_long_history = [dict(item) for item in self.traffic_long_history] if include_windows else None
+                traffic_rollup_source = self._traffic_rollup_source_locked() if include_windows else None
                 pending = dict(self._pending_traffic)
-                if any(pending.values()):
-                    history.append(dict(pending, ts=now_wall))
-                long_history = [dict(item) for item in self.traffic_long_history]
-                if any(pending.values()):
-                    long_history.append(dict(pending, ts=now_wall))
-                traffic = {
-                    'inbound_total': self.inbound_total,
-                    'outbound_total': self.outbound_total,
-                    'event_total': self.event_total,
-                    'failed_total': self.failed_total,
-                    'inbound_per_minute': self._traffic_rate(history, 'inbound', now_wall),
-                    'outbound_per_minute': self._traffic_rate(history, 'outbound', now_wall),
-                    'event_per_minute': self._traffic_rate(history, 'events', now_wall),
-                    'failed_per_minute': self._traffic_rate(history, 'failed', now_wall),
-                    'bucket_seconds': self.traffic_bucket_seconds,
-                    'history_capacity': self.traffic_history_size,
-                    'history': history,
+                inbound_total = self.inbound_total
+                outbound_total = self.outbound_total
+                event_total = self.event_total
+                failed_total = self.failed_total
+                long_maxlen = self.performance_long_history.maxlen
+                rollup_maxlen = self.performance_rollup_history.maxlen
+            # 在锁外执行深拷贝与窗口重采样，避免阻塞统计采样线程与流量入账。
+            performance = copy.deepcopy(last_sample)
+            performance['history'] = {
+                'interval': _non_negative_float(self.Proc_info.scan_interval, 1.0),
+                'capacity': self.history_size,
+                'timestamps': self._history_series('ts', perf_history),
+                'cpu_percent': self._history_series('cpu_percent', perf_history),
+                'load_1': self._history_series('load_1', perf_history),
+                'memory_percent': self._history_series('memory_percent', perf_history),
+                'swap_percent': self._history_series('swap_percent', perf_history),
+                'swap_in_bps': self._history_series('swap_in_bps', perf_history),
+                'swap_out_bps': self._history_series('swap_out_bps', perf_history),
+                'disk_percent': self._history_series('disk_percent', perf_history),
+                'disk_read_bps': self._history_series('disk_read_bps', perf_history),
+                'disk_write_bps': self._history_series('disk_write_bps', perf_history),
+                'network_recv_bps': self._history_series('network_recv_bps', perf_history),
+                'network_sent_bps': self._history_series('network_sent_bps', perf_history),
+                'process_count': self._history_series('process_count', perf_history),
+                'process_rss': self._history_series('process_rss', perf_history),
+                'process_cpu_percent': self._history_series('process_cpu_percent', perf_history),
+                'process_threads': self._history_series('process_threads', perf_history),
+                'process_handles': self._history_series('process_handles', perf_history),
+            }
+            performance['sampling'] = {
+                'interval': _non_negative_float(self.Proc_info.scan_interval, 1.0),
+                'history_capacity': self.history_size,
+                'long_history_capacity': long_maxlen,
+                'rollup_interval': ROLLUP_INTERVAL_SECONDS,
+                'rollup_capacity': rollup_maxlen,
+                'last_sampled_at': last_sample_at,
+            }
+            now_wall = time.time()
+            if any(pending.values()):
+                traffic_history.append(dict(pending, ts=now_wall))
+                if traffic_long_history is not None:
+                    traffic_long_history.append(dict(pending, ts=now_wall))
+            traffic = {
+                'inbound_total': inbound_total,
+                'outbound_total': outbound_total,
+                'event_total': event_total,
+                'failed_total': failed_total,
+                'inbound_per_minute': self._traffic_rate(traffic_history, 'inbound', now_wall),
+                'outbound_per_minute': self._traffic_rate(traffic_history, 'outbound', now_wall),
+                'event_per_minute': self._traffic_rate(traffic_history, 'events', now_wall),
+                'failed_per_minute': self._traffic_rate(traffic_history, 'failed', now_wall),
+                'bucket_seconds': self.traffic_bucket_seconds,
+                'history_capacity': self.traffic_history_size,
+                'history': traffic_history,
+            }
+            if include_windows:
+                performance['windows'] = {
+                    name: self._performance_window(
+                        name, now_wall, perf_rollup_source, raw_source=perf_long_history
+                    )
+                    for name in WINDOW_CONFIG
                 }
-                if include_windows:
-                    performance_rollup_source = self._performance_rollup_source_locked()
-                    traffic_rollup_source = self._traffic_rollup_source_locked()
-                    performance['windows'] = {
-                        name: self._performance_window(
-                            name, now_wall, performance_rollup_source
-                        )
-                        for name in WINDOW_CONFIG
-                    }
-                    traffic['windows'] = {
-                        name: self._traffic_window(
-                            name, now_wall, long_history, traffic_rollup_source
-                        )
-                        for name in WINDOW_CONFIG
-                    }
-                return {
-                    'available': True,
-                    'sampled_at': self._last_sample_at,
-                    'performance': performance,
-                    'traffic': traffic,
+                traffic['windows'] = {
+                    name: self._traffic_window(
+                        name, now_wall, traffic_long_history, traffic_rollup_source
+                    )
+                    for name in WINDOW_CONFIG
                 }
+            return {
+                'available': True,
+                'sampled_at': last_sample_at,
+                'performance': performance,
+                'traffic': traffic,
+            }
         except Exception:
             return unavailable_snapshot()
 
@@ -2013,7 +2055,10 @@ class server(API.Proc_templet):
                 self.sample()
             except Exception:
                 self.log(4, L10NAPI.t('statistics sample failed: {0}', traceback.format_exc()))
-            self.stop_event.wait(self.Proc_info.scan_interval)
+            wait_seconds = max(MIN_SCAN_INTERVAL_SECONDS, _non_negative_float(self.Proc_info.scan_interval, 1.0))
+            if time.monotonic() - self._last_viewer_at >= IDLE_VIEWER_TIMEOUT_SECONDS:
+                wait_seconds = max(wait_seconds, IDLE_SCAN_INTERVAL_SECONDS)
+            self.stop_event.wait(wait_seconds)
         self._memory_io.close()
 
     def on_terminate(self):

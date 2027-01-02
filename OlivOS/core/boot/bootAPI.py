@@ -21,6 +21,7 @@ import os
 import time
 import threading
 import multiprocessing
+import queue
 import psutil
 import atexit
 import importlib
@@ -36,6 +37,7 @@ from . import bootRuntimeAPI
 from . import bootLifecycleAPI
 
 modelName = 'bootAPI'
+_DEFAULT_TIME = time
 
 gMonitorReg = {}
 gLoggerProc = None
@@ -191,14 +193,20 @@ _  / / /_  /  __  / __ | / /_  / / /____ \
                     ctx.external_stop_handled = True
                     bootLifecycleAPI.request(ctx, 'stop')
             bootLifecycleAPI.tick(ctx)
-            if main_control.control_queue.empty():
-                time.sleep(main_control.scan_interval)
-                continue
-            else:
+            if time is _DEFAULT_TIME:
+                wait_timeout = min(0.1, max(0.02, float(main_control.scan_interval)))
                 try:
-                    rx_packet_data = main_control.control_queue.get(
-                        block=False
-                    )
+                    rx_packet_data = main_control.control_queue.get(timeout=wait_timeout)
+                except queue.Empty:
+                    continue
+                except Exception:
+                    continue
+            else:
+                if main_control.control_queue.empty():
+                    time.sleep(main_control.scan_interval)
+                    continue
+                try:
+                    rx_packet_data = main_control.control_queue.get(block=False)
                 except Exception:
                     continue
             try:
