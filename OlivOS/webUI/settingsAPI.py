@@ -398,6 +398,7 @@ def register_routes(host):
             raise ValueError(L10NAPI.t('Read settings and revision before saving'))
         if not isinstance(body.get('text'), str):
             raise ValueError(L10NAPI.t('Raw JSON text must be a string'))
+        confirm_non_loopback = _parse_confirm_flag(body, 'confirm_non_loopback')
         confirm_warnings = _parse_confirm_flag(body, 'confirm_warnings')
         confirm_dangerous = _parse_confirm_flag(body, 'confirm_dangerous')
         confirm_remote_lockout = _parse_confirm_flag(body, 'confirm_remote_lockout')
@@ -410,6 +411,7 @@ def register_routes(host):
             confirm_warnings=confirm_warnings,
             confirm_dangerous=confirm_dangerous,
             confirm_remote_lockout=confirm_remote_lockout,
+            confirm_non_loopback=confirm_non_loopback,
             proxied=viewer['proxied'],
             peer_host=viewer['peer_host'],
         )

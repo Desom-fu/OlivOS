@@ -167,7 +167,11 @@ def source_signature():
 
 LIBRARY_NAME = 'themes'
 TOKEN_NAME_RE = re.compile(r'^--[a-z0-9-]+$')
-TOKEN_FORBIDDEN_RE = re.compile(r'url\s*\(|@import|expression\s*\(', re.I)
+TOKEN_FORBIDDEN_RE = re.compile(
+    r'[;{}\r\n]|</|url\s*\(|@import|expression\s*\(|behavior\s*:|-moz-binding|javascript:|vbscript:|data:',
+    re.I,
+)
+MAX_THEME_TOKEN_CHARS = 1024
 SUPPORTED_API_VERSIONS = (1,)
 MAX_THEME_MANIFEST_BYTES = 256 * 1024
 MAX_THEME_CSS_BYTES = 2 * 1024 * 1024
@@ -265,7 +269,9 @@ def _validate_tokens(group, field):
     for name, value in group.items():
         if not isinstance(name, str) or not TOKEN_NAME_RE.match(name):
             raise ValueError(_l10n().t('invalid theme manifest field: {0}', field))
-        if not isinstance(value, str) or TOKEN_FORBIDDEN_RE.search(value):
+        if (not isinstance(value, str)
+                or len(value) > MAX_THEME_TOKEN_CHARS
+                or TOKEN_FORBIDDEN_RE.search(value)):
             raise ValueError(_l10n().t('invalid theme manifest field: {0}', field))
 
 

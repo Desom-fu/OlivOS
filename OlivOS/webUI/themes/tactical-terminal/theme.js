@@ -87,7 +87,7 @@
   }
 
   function refreshStatus() {
-    if (!statusLabel || !statusHost) return;
+    if (document.hidden || !statusLabel || !statusHost) return;
     const [label, state] = uplink();
     statusLabel.textContent = label;
     statusHost.dataset.state = state;
@@ -158,30 +158,61 @@
     }
   }
 
+  function stopLogTimer() {
+    if (logTimer !== null) {
+      window.clearInterval(logTimer);
+      logTimer = null;
+    }
+  }
+
+  function canPollLogs(page = currentPage) {
+    if (page !== 'dashboard' || !dashboardExtra || !logList || document.hidden) return false;
+    if (currentContext && currentContext.authenticated === false) return false;
+    if (typeof currentContext?.isAuthenticated === 'function' && !currentContext.isAuthenticated()) {
+      return false;
+    }
+    const shell = document.getElementById('shell');
+    const login = document.getElementById('login');
+    if (shell && shell.hidden) return false;
+    if (login && !login.hidden) return false;
+    return true;
+  }
+
   async function loadLogs() {
-    if (currentPage !== 'dashboard' || !logList || logLoading ||
-        typeof window.api !== 'function') return;
+    if (!canPollLogs() || logLoading || typeof window.api !== 'function') return;
     const request = ++logRequest;
     logLoading = true;
     try {
       const result = await window.api('/api/logs?level=&tail=6');
-      if (request !== logRequest || currentPage !== 'dashboard') return;
+      if (request !== logRequest || !canPollLogs()) return;
       renderLogs(Array.isArray(result?.items) ? result.items : []);
-    } catch {
-      if (request === logRequest && currentPage === 'dashboard') renderLogs([], 'error');
+    } catch (error) {
+      if (error?.authHandled || error?.status === 401 || error?.status === 403 || error?.status === 429) {
+        stopLogTimer();
+        return;
+      }
+      if (request === logRequest && canPollLogs()) renderLogs([], 'error');
     } finally {
       if (request === logRequest) logLoading = false;
     }
   }
 
   function syncLogTimer(page) {
-    if (page === 'dashboard' && dashboardExtra) {
+    if (canPollLogs(page)) {
       loadLogs();
       if (logTimer === null) logTimer = window.setInterval(loadLogs, 15000);
-    } else if (logTimer !== null) {
-      window.clearInterval(logTimer);
-      logTimer = null;
+    } else {
+      stopLogTimer();
     }
+  }
+
+  function onVisibilityChange() {
+    if (document.hidden) {
+      stopLogTimer();
+      return;
+    }
+    refreshStatus();
+    syncLogTimer(currentPage);
   }
 
   function decorateCards() {
@@ -464,6 +495,7 @@
 
       buildDashboardExtra();
       observeCards();
+      document.addEventListener('visibilitychange', onVisibilityChange);
       ticker = window.setInterval(refreshStatus, 1000);
       render(context);
     },
@@ -471,14 +503,12 @@
       render(context);
     },
     unmount() {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (ticker !== null) {
         window.clearInterval(ticker);
         ticker = null;
       }
-      if (logTimer !== null) {
-        window.clearInterval(logTimer);
-        logTimer = null;
-      }
+      stopLogTimer();
       if (commandTimer !== null) {
         window.clearTimeout(commandTimer);
         commandTimer = null;

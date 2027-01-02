@@ -1144,7 +1144,7 @@ def test_onebot_http_post_reports_heartbeat_status(client, host):
     ).status_code == 200
     assert flask_client.post(
         '/OlivOSMsgApi/qq/onebot/default', data='not json',
-    ).status_code == 200
+    ).status_code == 400
     assert client.get('/api/status').json['account_connections'][bot.hash] == 'online'
     # 超过心跳窗口后回落为离线，但仍是已知状态。
     service.activity._seen[service.activity._index[bot.hash]] = (

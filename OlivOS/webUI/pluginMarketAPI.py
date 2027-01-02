@@ -339,8 +339,22 @@ def _normalize_ip(ip_value):
     return ip
 
 
+_CGNAT_NET = ipaddress.ip_network('100.64.0.0/10')
+_SIXTOFOUR_NET = ipaddress.ip_network('2002::/16')
+_TEREDO_NET = ipaddress.ip_network('2001::/32')
+
+
 def is_non_public_ip(ip_value):
     ip = _normalize_ip(ip_value)
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip in _SIXTOFOUR_NET or ip in _TEREDO_NET:
+            return True
+        if ip.sixtofour is not None and is_non_public_ip(ip.sixtofour):
+            return True
+        if ip.teredo is not None and any(is_non_public_ip(addr) for addr in ip.teredo):
+            return True
     return (
         not ip.is_global
         or ip.is_loopback
@@ -350,6 +364,40 @@ def is_non_public_ip(ip_value):
         or ip.is_reserved
         or ip.is_unspecified
     )
+
+
+class _PinnedMarketHTTPAdapter(requests.adapters.HTTPAdapter):
+    """连接前将 TCP 目标固定到已校验的公网 IP，保留原始 SNI 与证书校验以阻断 DNS Rebinding TOCTOU。"""
+
+    def __init__(self, pinned_ip, target_hostname, **kwargs):
+        self._pinned_ip = str(pinned_ip)
+        self._target_hostname = str(target_hostname)
+        super().__init__(**kwargs)
+
+    def _pinned_pool(self, scheme, port):
+        if scheme == 'https':
+            return self.poolmanager.connection_from_host(
+                self._pinned_ip,
+                port=port or 443,
+                scheme='https',
+                pool_kwargs={
+                    'server_hostname': self._target_hostname,
+                    'assert_hostname': self._target_hostname,
+                },
+            )
+        return self.poolmanager.connection_from_host(
+            self._pinned_ip,
+            port=port or 80,
+            scheme='http',
+        )
+
+    def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):
+        parsed = urlsplit(request.url)
+        return self._pinned_pool(parsed.scheme.lower(), parsed.port)
+
+    def get_connection(self, url, proxies=None):
+        parsed = urlsplit(url)
+        return self._pinned_pool(parsed.scheme.lower(), parsed.port)
 
 
 def resolve_host_ips(hostname, port=443):
@@ -377,12 +425,12 @@ def resolve_host_ips(hostname, port=443):
     return resolved
 
 
-def verify_url_target(url, *, allow_private_network=False, resolver=None):
+def _verify_and_resolve_url_target(url, *, allow_private_network=False, resolver=None):
     validate_https_url(url)
     parsed = urlsplit(url)
     hostname = (parsed.hostname or '').lower()
     if allow_private_network:
-        return url
+        return url, []
     if hostname == 'localhost' or hostname.endswith('.localhost'):
         raise MarketSecurityError(
             L10NAPI.t('Market request blocked: private or loopback address is not allowed ({0})', hostname)
@@ -398,7 +446,14 @@ def verify_url_target(url, *, allow_private_network=False, resolver=None):
             raise MarketSecurityError(
                 L10NAPI.t('Market request blocked: private or loopback address is not allowed ({0})', hostname)
             )
-    return url
+    return url, ips
+
+
+def verify_url_target(url, *, allow_private_network=False, resolver=None):
+    verified_url, _ips = _verify_and_resolve_url_target(
+        url, allow_private_network=allow_private_network, resolver=resolver,
+    )
+    return verified_url
 
 
 def _select_request_proxy(session, url):
@@ -535,20 +590,62 @@ def request_with_redirects(
         clean_headers.pop(forbidden, None)
 
     for hop in range(max_redirects + 1):
-        verify_url_target(current_url, allow_private_network=allow_private_network, resolver=resolver)
+        _verified_url, resolved_ips = _verify_and_resolve_url_target(
+            current_url, allow_private_network=allow_private_network, resolver=resolver,
+        )
         if allowed_origins is not None and origin_of(current_url) not in allowed_origins:
             raise MarketSecurityError(
                 L10NAPI.t('Market detail URL is outside the allowed source origin')
             )
         proxy_url = _select_request_proxy(session, current_url)
-        response = session.request(
-            current_method,
-            current_url,
-            headers=clean_headers,
-            timeout=timeout,
-            stream=stream,
-            allow_redirects=False,
+        use_pinned = (
+            not allow_private_network
+            and not proxy_url
+            and bool(resolved_ips)
+            and isinstance(session, requests.Session)
+            and getattr(session.request, '__func__', None) is requests.Session.request
         )
+        if use_pinned:
+            parsed_hop = urlsplit(current_url)
+            pinned_session = requests.Session()
+            pinned_session.trust_env = False
+            pinned_session.proxies = {}
+            pinned_session.headers.update(session.headers)
+            pinned_session.verify = session.verify
+            pinned_session.cert = session.cert
+            pinned_adapter = _PinnedMarketHTTPAdapter(resolved_ips[0], parsed_hop.hostname or '')
+            pinned_session.mount('https://', pinned_adapter)
+            pinned_session.mount('http://', pinned_adapter)
+            try:
+                response = pinned_session.request(
+                    current_method,
+                    current_url,
+                    headers=clean_headers,
+                    timeout=timeout,
+                    stream=stream,
+                    allow_redirects=False,
+                )
+            except BaseException:
+                pinned_session.close()
+                raise
+            orig_close = response.close
+
+            def _close_with_pinned_session(_orig=orig_close, _ps=pinned_session):
+                try:
+                    _orig()
+                finally:
+                    _ps.close()
+
+            response.close = _close_with_pinned_session
+        else:
+            response = session.request(
+                current_method,
+                current_url,
+                headers=clean_headers,
+                timeout=timeout,
+                stream=stream,
+                allow_redirects=False,
+            )
         try:
             _check_connected_peer(
                 response,
@@ -1852,12 +1949,7 @@ class MarketManager:
             active_tasks = list(self.tasks.values())
         for task in active_tasks:
             task['cancel_event'].set()
-            resp = task.get('active_response')
-            if resp is not None:
-                try:
-                    resp.close()
-                except Exception:
-                    pass
+            task['cancelled'] = True
         self.executor.shutdown(wait=False)
 
     @property
@@ -3465,15 +3557,9 @@ class MarketManager:
                 raise MarketNotFoundError(L10NAPI.t('Market download task does not exist'))
             if task['status'] in ('done', 'failed', 'cancelled'):
                 return self._task_public_dict(task)
+            # 仅通过原子取消标记通知下载线程自行中断并关闭 Response，避免跨线程关闭底层流。
             task['cancel_event'].set()
             task['cancelled'] = True
-            resp = task.get('active_response')
-        if resp is not None:
-            try:
-                resp.close()
-            except Exception:
-                pass
-        with self.lock:
             return self._task_public_dict(task)
 
     def _cleanup_task_files(self, task_id):

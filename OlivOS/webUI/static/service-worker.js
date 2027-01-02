@@ -1,6 +1,6 @@
 'use strict';
 
-const CACHE_NAME = 'olivos-webui-v3';
+const CACHE_NAME = 'olivos-webui-v4';
 const CACHE_PREFIX = 'olivos-webui-';
 // 语言只影响 manifest 查询参数，应用外壳按缓存版本整体更新。
 const STATIC_FILES_URL = '/static/static-files.json';
@@ -24,6 +24,7 @@ async function loadAppShell() {
       .filter(([, config]) => config.precache !== false)
       .map(([name]) => `/${name}`),
     ...(files.static || []).map((name) => `/static/${name}`),
+    ...(files.theme || []).map((name) => `/static/${name}`),
   ];
   if (!urls.includes(STATIC_FILES_URL)) urls.push(STATIC_FILES_URL);
   return {

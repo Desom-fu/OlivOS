@@ -26,6 +26,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -111,7 +112,12 @@ def safe_url(value):
         return False
     try:
         parsed = urlsplit(value)
-        return parsed.scheme in ('http', 'https') and bool(parsed.hostname) and not parsed.username
+        return (
+            parsed.scheme in ('http', 'https')
+            and bool(parsed.hostname)
+            and not parsed.username
+            and not parsed.password
+        )
     except ValueError:
         return False
 
@@ -826,9 +832,10 @@ def register_routes(host):
                     return jsonify(error=OlivOS.L10NAPI.t('The login request format is invalid')), 400
                 password = body.get('password')
                 ticket = body.get('ticket')
-            with host.lock:
-                status = host.authenticate(token, request.remote_addr, password=password, ticket=ticket)
-                g.webui_auth_revision = host.credentials['revision'] if host.credentials else None
+            status, auth_revision = host.authenticate_with_revision(
+                token, request.remote_addr, password=password, ticket=ticket,
+            )
+            g.webui_auth_revision = auth_revision
             if status != 200:
                 if ticket is not None and status != 429:
                     g.webui_auth_error = OlivOS.L10NAPI.t(
@@ -848,12 +855,41 @@ def register_routes(host):
                 return response, status
         return None
 
+    def _auth_revision_stale():
+        return (
+            host.credentials is None
+            or getattr(g, 'webui_auth_revision', None) != host.credentials['revision']
+        )
+
+    def _stale_auth_response():
+        return jsonify(error=OlivOS.L10NAPI.t('The password has been updated; please sign in again')), 401
+
     @app.after_request
     def headers(response):
         host.log_access(request.method, request.url_rule.rule if request.url_rule else '<unmatched>',
                         response.status_code, request.remote_addr, g.webui_started_at,
                         getattr(g, 'webui_auth_error', None), request.headers.get('Origin'), request.host)
-        response.headers['Cache-Control'] = 'no-store'
+        is_static = (
+            request.method == 'GET'
+            and response.status_code == 200
+            and request.path.startswith('/static/')
+            and request.path != '/static/static-files.json'
+        )
+        is_dynamic_theme = request.path in (
+            '/static/themeData.js',
+            '/static/themes.css',
+            '/static/themeBehaviors.js',
+        )
+        if is_static:
+            if request.args.get('v'):
+                response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+            elif is_dynamic_theme:
+                # 主题资产可能随插件安装/卸载变更，配合强 ETag 走协商缓存，既省流量又不脏读。
+                response.headers['Cache-Control'] = 'public, max-age=0, must-revalidate'
+            else:
+                response.headers['Cache-Control'] = 'public, max-age=3600'
+        else:
+            response.headers['Cache-Control'] = 'no-store'
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['Referrer-Policy'] = 'no-referrer'
         if request.path.startswith('/plugin/'):
@@ -873,6 +909,47 @@ def register_routes(host):
                 "object-src 'none'; connect-src 'self' https:; frame-src 'self' https: http:; "
                 "frame-ancestors 'none'; base-uri 'none'"
             )
+        # 静态资源附加基于内容的 ETag，命中 If-None-Match 直接返回 304；大文本按需 gzip 压缩。
+        if (
+            request.method == 'GET'
+            and response.status_code == 200
+            and not response.headers.get('Content-Encoding')
+            and (request.path.startswith('/static/') or request.path in ('/', '/service-worker.js'))
+        ):
+            raw_data = None
+            if is_static:
+                response.direct_passthrough = False
+                raw_data = response.get_data()
+                etag_val = '"' + hashlib.sha256(raw_data).hexdigest()[:16] + '"'
+                response.headers['ETag'] = etag_val
+                if_none_match = request.headers.get('If-None-Match', '')
+                if if_none_match:
+                    candidates = [
+                        item.strip().removeprefix('W/')
+                        for item in if_none_match.split(',')
+                    ]
+                    if '*' in candidates or etag_val in candidates:
+                        response.status_code = 304
+                        response.set_data(b'')
+                        response.headers.pop('Content-Length', None)
+                        return response
+            if 'gzip' in (request.headers.get('Accept-Encoding', '') or '').lower():
+                mimetype = (response.mimetype or '').lower()
+                if (
+                    mimetype.startswith('text/')
+                    or mimetype in ('application/javascript', 'application/json', 'image/svg+xml')
+                ):
+                    import gzip
+                    if raw_data is None:
+                        response.direct_passthrough = False
+                        raw_data = response.get_data()
+                    if len(raw_data) >= 1024:
+                        compressed = gzip.compress(raw_data, compresslevel=6)
+                        if len(compressed) < len(raw_data):
+                            response.set_data(compressed)
+                            response.headers['Content-Encoding'] = 'gzip'
+                            response.headers['Content-Length'] = str(len(compressed))
+                            response.vary.add('Accept-Encoding')
         return response
 
     @app.errorhandler(ValueError)
@@ -917,10 +994,47 @@ def register_routes(host):
         response.headers['Vary'] = 'Accept-Language'
         return response
 
+    def _compute_webui_cache_version():
+        hasher = hashlib.sha256()
+        static_dir = Path(host.static_path)
+        entry_name = host.static_assets.get('entry', 'index.html')
+        static_names = [entry_name] + [
+            item for item in host.static_assets.get('root', ())
+            if item != 'service-worker.js'
+        ] + list(host.static_assets.get('static', ()))
+        for item in sorted(set(static_names)):
+            file_path = static_dir / item
+            if file_path.is_file():
+                try:
+                    st = file_path.stat()
+                    hasher.update(f'{item}:{st.st_size}:{st.st_mtime_ns}\n'.encode('utf-8'))
+                except OSError:
+                    continue
+        if themeBundleAPI.available():
+            hasher.update(repr(themeBundleAPI.source_signature()).encode('utf-8'))
+        hasher.update(repr(themeBundleAPI.library_signature(getattr(host, 'root', None))).encode('utf-8'))
+        return hasher.hexdigest()[:12]
+
     def root_asset(name):
         config = host.static_assets['root'][name]
         if name == 'manifest.webmanifest':
             return manifest_response(name, config)
+        if name == 'service-worker.js':
+            path = Path(host.static_path) / name
+            try:
+                script = path.read_text(encoding='utf-8')
+            except OSError:
+                abort(404)
+            version_hash = _compute_webui_cache_version()
+            script = re.sub(
+                r"const CACHE_NAME = 'olivos-webui-[^']+';",
+                f"const CACHE_NAME = 'olivos-webui-{version_hash}';",
+                script,
+                count=1,
+            )
+            response = app.response_class(script, mimetype=config['mimetype'])
+            response.headers.update(config.get('headers', {}))
+            return response
         response = send_from_directory(str(host.static_path), name, mimetype=config['mimetype'])
         response.headers.update(config.get('headers', {}))
         return response
@@ -929,6 +1043,7 @@ def register_routes(host):
         app.add_url_rule('/' + name, endpoint='root_asset_' + str(asset_index),
                          view_func=root_asset, defaults={'name': name})
 
+    theme_asset_lock = threading.Lock()
     theme_asset_cache = {'signature': None, 'data': None, 'css': None, 'behaviors': None}
 
     def theme_asset(name):
@@ -950,20 +1065,22 @@ def register_routes(host):
         static_path = Path(host.static_path) / name
         if source_mode and themeBundleAPI.available():
             signature = ('source', themeBundleAPI.source_signature(), library_signature)
-            if theme_asset_cache['signature'] != signature:
-                errors = []
-                try:
-                    merged = themeBundleAPI.render_bundles_with_library(
-                        themeBundleAPI.render_bundles(), root=root, errors=errors)
-                except ValueError:
-                    abort(500)
-                for theme_id, reason in errors:
-                    host.log(3, OlivOS.L10NAPI.t(
-                        'Skipped theme library entry [{0}]: {1}', theme_id, reason))
-                theme_asset_cache.update(
-                    signature=signature,
-                    **dict(zip(('data', 'css', 'behaviors'), merged)))
-            return app.response_class(theme_asset_cache[key], mimetype=mimetype)
+            with theme_asset_lock:
+                if theme_asset_cache['signature'] != signature:
+                    errors = []
+                    try:
+                        merged = themeBundleAPI.render_bundles_with_library(
+                            themeBundleAPI.render_bundles(), root=root, errors=errors)
+                    except ValueError:
+                        abort(500)
+                    for theme_id, reason in errors:
+                        host.log(3, OlivOS.L10NAPI.t(
+                            'Skipped theme library entry [{0}]: {1}', theme_id, reason))
+                    theme_asset_cache.update(
+                        signature=signature,
+                        **dict(zip(('data', 'css', 'behaviors'), merged)))
+                cached_payload = theme_asset_cache[key]
+            return app.response_class(cached_payload, mimetype=mimetype)
         if static_path.is_file() and not library_signature:
             return send_from_directory(str(host.static_path), name, mimetype=mimetype)
         builtin = None
@@ -987,15 +1104,17 @@ def register_routes(host):
             for item in ('themeData.js', 'themes.css', 'themeBehaviors.js')
             if (Path(host.static_path) / item).is_file())
         signature = ('static', static_signature, library_signature)
-        if theme_asset_cache['signature'] != signature:
-            errors = []
-            merged = themeBundleAPI.render_bundles_with_library(builtin, root=root, errors=errors)
-            for theme_id, reason in errors:
-                host.log(3, OlivOS.L10NAPI.t(
-                    'Skipped theme library entry [{0}]: {1}', theme_id, reason))
-            theme_asset_cache.update(
-                signature=signature, **dict(zip(('data', 'css', 'behaviors'), merged)))
-        return app.response_class(theme_asset_cache[key], mimetype=mimetype)
+        with theme_asset_lock:
+            if theme_asset_cache['signature'] != signature:
+                errors = []
+                merged = themeBundleAPI.render_bundles_with_library(builtin, root=root, errors=errors)
+                for theme_id, reason in errors:
+                    host.log(3, OlivOS.L10NAPI.t(
+                        'Skipped theme library entry [{0}]: {1}', theme_id, reason))
+                theme_asset_cache.update(
+                    signature=signature, **dict(zip(('data', 'css', 'behaviors'), merged)))
+            cached_payload = theme_asset_cache[key]
+        return app.response_class(cached_payload, mimetype=mimetype)
 
     @app.get('/static/<name>')
     def assets(name):
@@ -1076,11 +1195,15 @@ def register_routes(host):
     def accounts():
         if request.method == 'GET':
             with host.lock:
+                if _auth_revision_stale():
+                    return _stale_auth_response()
                 return jsonify(account_response(load_accounts(host)))
         body = request.get_json()
         if not isinstance(body, dict) or not isinstance(body.get('revision'), str):
             raise ValueError(OlivOS.L10NAPI.t('Read the account list and revision before saving'))
         with host.lock:
+            if _auth_revision_stale():
+                return _stale_auth_response()
             parse_accounts(body, load_accounts(host))
         result, code = host.submit_accounts(body)
         return jsonify(result), code
@@ -1247,33 +1370,39 @@ def register_routes(host):
                 type(priority) is not int or not 0 <= priority <= PLUGIN_PRIORITY_LIMIT
             ):
                 raise ValueError(OlivOS.L10NAPI.t('Priority must be a non-negative integer'))
-        document, error = load_plugin_priority_document(host)
-        if document is None:
-            return jsonify(error=error), 409
-        if body['revision'] != plugin_priority_revision(document):
-            return jsonify(error=OlivOS.L10NAPI.t(
-                'Plugin priorities were changed by another window; refresh and retry'
-            )), 409
-        entries = document['plugins']
-        for namespace, priority in changes.items():
-            if priority is None:
-                entries.pop(namespace, None)
-                continue
-            entry = entries.get(namespace)
-            if isinstance(entry, dict):
-                entry['priority'] = priority
-            else:
-                entries[namespace] = {'priority': priority}
-        save_plugin_priority_document(host, document)
+        with host.lock:
+            if _auth_revision_stale():
+                return _stale_auth_response()
+            document, error = load_plugin_priority_document(host)
+            if document is None:
+                return jsonify(error=error), 409
+            if body['revision'] != plugin_priority_revision(document):
+                return jsonify(error=OlivOS.L10NAPI.t(
+                    'Plugin priorities were changed by another window; refresh and retry'
+                )), 409
+            entries = document['plugins']
+            for namespace, priority in changes.items():
+                if priority is None:
+                    entries.pop(namespace, None)
+                    continue
+                entry = entries.get(namespace)
+                if isinstance(entry, dict):
+                    entry['priority'] = priority
+                else:
+                    entries[namespace] = {'priority': priority}
+            save_plugin_priority_document(host, document)
+            new_revision = plugin_priority_revision(document)
         host.send_control('send', {
             'target': {'type': 'plugin', 'fliter': 'control_only'},
             'data': {'action': 'plugin_priority_reload'},
         })
-        return jsonify(ok=True, revision=plugin_priority_revision(document))
+        return jsonify(ok=True, revision=new_revision)
 
     @app.get('/api/plugins/accounts')
     def plugin_accounts_get():
         with host.lock:
+            if _auth_revision_stale():
+                return _stale_auth_response()
             document, error = load_plugin_accounts_document(host)
             loaded_accounts = load_accounts(host)
             nicknames = host._account_nickname_snapshot()
@@ -1331,6 +1460,8 @@ def register_routes(host):
                     deduped.append(item)
             normalized_changes[namespace] = deduped
         with host.lock:
+            if _auth_revision_stale():
+                return _stale_auth_response()
             document, error = load_plugin_accounts_document(host)
             if document is None:
                 return jsonify(error=error), 409
@@ -1412,6 +1543,9 @@ def register_routes(host):
 
     @app.post('/api/plugins/reload')
     def reload_plugins():
+        with host.lock:
+            if _auth_revision_stale():
+                return _stale_auth_response()
         started_at = time.time()
         host.send_control('restart_send', {'type': 'plugin', 'started_at': started_at})
         return jsonify(ok=True, started_at=started_at), 202
@@ -1422,8 +1556,11 @@ def register_routes(host):
         if not isinstance(body, dict):
             raise ValueError(OlivOS.L10NAPI.t('The plugin event must be an object'))
         namespace, event = body.get('namespace'), body.get('event')
-        if not isinstance(namespace, str) or namespace not in host.plugins:
-            raise ValueError(OlivOS.L10NAPI.t('The plugin does not exist'))
+        with host.lock:
+            if _auth_revision_stale():
+                return _stale_auth_response()
+            if not isinstance(namespace, str) or namespace not in host.plugins:
+                raise ValueError(OlivOS.L10NAPI.t('The plugin does not exist'))
         if not isinstance(event, str) or not event or len(event) > 256:
             raise ValueError(OlivOS.L10NAPI.t('Invalid event name'))
         data = {'action': 'plugin_menu', 'namespace': namespace, 'event': event}
@@ -1439,6 +1576,9 @@ def register_routes(host):
 
     @app.delete('/api/themes/<theme_id>')
     def delete_theme(theme_id):
+        with host.lock:
+            if _auth_revision_stale():
+                return _stale_auth_response()
         if not isinstance(theme_id, str) or not themeBundleAPI.THEME_ID_RE.match(theme_id):
             abort(404)
         if theme_id in themeBundleAPI.builtin_theme_ids():
@@ -1490,6 +1630,9 @@ def register_routes(host):
 
     @app.put('/api/update/settings')
     def set_update_channel():
+        with host.lock:
+            if _auth_revision_stale():
+                return _stale_auth_response()
         body = request.get_json(silent=True)
         channel = body.get('channel') if isinstance(body, dict) else None
         if channel not in ('latest', 'beta'):
@@ -1502,6 +1645,9 @@ def register_routes(host):
 
     @app.post('/api/update/install')
     def update_install():
+        with host.lock:
+            if _auth_revision_stale():
+                return _stale_auth_response()
         body = request.get_json(silent=True)
         candidate_id = body.get('candidate_id') if isinstance(body, dict) else None
         if not isinstance(candidate_id, str) or not candidate_id.strip():
@@ -1519,6 +1665,8 @@ def register_routes(host):
                 or type(body.get('started_at')) not in (int, float)):
             raise ValueError(OlivOS.L10NAPI.t('Invalid update attempt'))
         with host.lock:
+            if _auth_revision_stale():
+                return _stale_auth_response()
             # 只接受主控已确认的本次安装；同一个标签页重试也不能取消后续任务。
             operation = host.instance_operation or {}
             if (operation.get('operation') != 'update'
@@ -1535,6 +1683,8 @@ def register_routes(host):
     @app.post('/api/restart')
     def restart_total():
         with host.lock:
+            if _auth_revision_stale():
+                return _stale_auth_response()
             instance = instance_status(host)
             if not instance.get('restart_supported'):
                 return jsonify(error=OlivOS.L10NAPI.t('Restart requires the OlivOS launcher'),
@@ -1554,7 +1704,10 @@ def register_routes(host):
 
     @app.post('/api/exit')
     def exit_total():
-        host.send_control('exit_total', host.Proc_name)
+        with host.lock:
+            if _auth_revision_stale():
+                return _stale_auth_response()
+            host.send_control('exit_total', host.Proc_name)
         return jsonify(ok=True), 202
 
     pluginMarketAPI.register_routes(host)

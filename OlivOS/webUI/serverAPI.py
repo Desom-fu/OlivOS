@@ -175,6 +175,7 @@ class server(OlivOS.API.Proc_templet):
         self.listen_path = self.root / 'data/webui/listen.json'
         self.loop = None
         self.sockets = set()
+        self._ws_waiters = set()
         self.local_manager = None
         self.credentials = None
         password_display = _runtime_password_display(self.runtime)
@@ -242,37 +243,68 @@ class server(OlivOS.API.Proc_templet):
 
         pageAPI.register_routes(self)
 
-    def authenticate(self, token, address, origin=None, host=None, password=None, ticket=None):
-        """来源不限；密码只在登录时验证，API/WS 只接受本次运行签发的凭据。"""
+    def authenticate_with_revision(self, token, address, origin=None, host=None, password=None, ticket=None):
+        """来源不限；密码只在登录时于全局锁外执行 scrypt 校验，防止并发登录阻塞主锁。"""
         now = time.monotonic()
         with self.lock:
             # 旧页面恢复连接会并发发送运行期凭据；失效仅需重新登录，不能累加密码错误。
             # 请求若同时提交密码/一次性凭证，仍执行下面的正常认证限流。
             if (password is None and ticket is None and isinstance(token, str)
                     and token.startswith('webui.') and not self.browser_valid(token)):
-                return 401
+                return 401, (self.credentials['revision'] if self.credentials else None)
             attempts = self.failures.get(address, deque())
             while attempts and now - attempts[0] > 60:
                 attempts.popleft()
             if len(attempts) >= 10:
-                return 429
-            if self.credentials is None:
-                return 401
-            valid = self.browser_valid(token)
-            if password is not None:
-                valid = authAPI.verify(password, self.credentials)
-            elif ticket is not None:
-                key = self.credential_key(ticket)
-                valid = self.login_tickets.pop(key, 0) > now
-            if valid:
+                return 429, (self.credentials['revision'] if self.credentials else None)
+            creds_snapshot = self.credentials
+            if creds_snapshot is None:
+                return 401, None
+            if password is None:
+                valid = self.browser_valid(token)
+                if ticket is not None:
+                    key = self.credential_key(ticket)
+                    valid = self.login_tickets.pop(key, 0) > now
+                if valid:
+                    self.failures.pop(address, None)
+                    return 200, creds_snapshot['revision']
+                attempts.append(now)
+                self.failures[address] = attempts
+                self.failures.move_to_end(address)
+                while len(self.failures) > 1024:
+                    self.failures.popitem(last=False)
+                return 401, creds_snapshot['revision']
+            creds_copy = dict(creds_snapshot)
+            expected_revision = creds_snapshot['revision']
+
+        # 密码哈希校验在 self.lock 锁外执行，避免高开销 scrypt 冻死 WS 与其他路由。
+        password_ok = authAPI.verify(password, creds_copy)
+
+        finish_now = time.monotonic()
+        with self.lock:
+            current_creds = self.credentials
+            current_revision = current_creds['revision'] if current_creds else None
+            attempts = self.failures.get(address, deque())
+            while attempts and finish_now - attempts[0] > 60:
+                attempts.popleft()
+            if len(attempts) >= 10:
+                return 429, current_revision
+            if password_ok and current_creds is not None and current_revision == expected_revision:
                 self.failures.pop(address, None)
-                return 200
-            attempts.append(now)
+                return 200, current_revision
+            attempts.append(finish_now)
             self.failures[address] = attempts
             self.failures.move_to_end(address)
             while len(self.failures) > 1024:
                 self.failures.popitem(last=False)
-            return 401
+            return 401, current_revision
+
+    def authenticate(self, token, address, origin=None, host=None, password=None, ticket=None):
+        """来源不限；密码只在登录时验证，API/WS 只接受本次运行签发的凭据。"""
+        status, _revision = self.authenticate_with_revision(
+            token, address, origin=origin, host=host, password=password, ticket=ticket,
+        )
+        return status
 
     @staticmethod
     def authentication_error(status, token=''):
@@ -451,6 +483,16 @@ class server(OlivOS.API.Proc_templet):
             state.pop('speed_bps', None)
         self.update_state = state
 
+    def _notify_ws_waiters(self):
+        with self.lock:
+            waiters = list(self._ws_waiters)
+        for w_loop, w_event in waiters:
+            if not w_loop.is_closed():
+                try:
+                    w_loop.call_soon_threadsafe(w_event.set)
+                except RuntimeError:
+                    pass
+
     def publish(self, stream, item):
         with self.lock:
             self.sequence += 1
@@ -461,6 +503,7 @@ class server(OlivOS.API.Proc_templet):
             self.streams.setdefault(stream, deque(maxlen=self.limit)).append(item)
             if stream == 'logs' and item.get('level', 2) in self.log_levels:
                 self.log_levels[item.get('level', 2)].append(item)
+        self._notify_ws_waiters()
 
     def snapshot(self, stream, since=0, session=None, level=None):
         with self.lock:
@@ -842,9 +885,7 @@ class server(OlivOS.API.Proc_templet):
 
         protocols = [part.strip() for part in request.headers.get('Sec-WebSocket-Protocol', '').split(',')]
         token = next((part[6:] for part in protocols if part.startswith('token.')), '')
-        with self.lock:
-            status = self.authenticate(token, request.remote)
-            revision = self.credentials['revision'] if self.credentials else None
+        status, revision = self.authenticate_with_revision(token, request.remote)
         if status != 200:
             return reject(self.authentication_error(status, token), status)
         session = request.query.get('session')
@@ -880,23 +921,40 @@ class server(OlivOS.API.Proc_templet):
 
         async def push():
             nonlocal cursor
-            # 第一帧为历史，随后每 50ms 批量发送；慢客户端不会积累无界队列。
+            # 第一帧为历史，随后由 publish() 事件驱动唤醒发送，无新消息时仅低频保活校验凭据。
             first = True
-            while not socket.closed:
+            running_loop = asyncio.get_running_loop()
+            notify_event = asyncio.Event()
+            waiter = (running_loop, notify_event)
+            with self.lock:
+                self._ws_waiters.add(waiter)
+            try:
+                while not socket.closed:
+                    with self.lock:
+                        valid = self.browser_valid(token)
+                    if not valid:
+                        await socket.close(code=1008, message=b'Login expired')
+                        break
+                    notify_event.clear()
+                    items = self.snapshot(stream, cursor, session, level)
+                    if items or first:
+                        if items:
+                            cursor = items[-1]['sequence']
+                        await asyncio.wait_for(socket.send_json({
+                            'type': 'history' if first else 'batch', 'items': items, 'limit': self.limit,
+                        }), 10)
+                        first = False
+                        # 高吞吐日志突发时合并 20ms 窗口，避免单条高频发帧
+                        if items and not notify_event.is_set():
+                            await asyncio.sleep(0.02)
+                            continue
+                    try:
+                        await asyncio.wait_for(notify_event.wait(), timeout=1.0)
+                    except asyncio.TimeoutError:
+                        pass
+            finally:
                 with self.lock:
-                    valid = self.browser_valid(token)
-                if not valid:
-                    await socket.close(code=1008, message=b'Login expired')
-                    break
-                items = self.snapshot(stream, cursor, session, level)
-                if items or first:
-                    if items:
-                        cursor = items[-1]['sequence']
-                    await asyncio.wait_for(socket.send_json({
-                        'type': 'history' if first else 'batch', 'items': items, 'limit': self.limit,
-                    }), 10)
-                    first = False
-                await asyncio.sleep(0.05)
+                    self._ws_waiters.discard(waiter)
 
         task = asyncio.create_task(push())
         try:
@@ -927,12 +985,23 @@ class server(OlivOS.API.Proc_templet):
         route = request.path if upload else '<body-limit>'
         remote = getattr(request, 'remote', '')
         host_header = getattr(request, 'host', None)
+        # 在读取请求体（特别是最高 100MiB 上传体）之前先完成 Token 前置鉴权，阻断未认证磁盘/内存 DoS。
+        if request.path.startswith('/api/') and request.path not in ('/api/health', '/api/login'):
+            token = request.headers.get('X-Auth-Token', '')
+            auth_status = self.authenticate(token, remote)
+            if auth_status != 200:
+                message = self.authentication_error(auth_status, token)
+                self.log_access(request.method, request.path, auth_status, remote, started_at, message,
+                                request.headers.get('Origin'), host_header)
+                headers = {'Retry-After': '60'} if auth_status == 429 else None
+                return web.json_response({'error': message}, status=auth_status, headers=headers)
         if request.content_length is not None and request.content_length > limit:
             self.log_access(request.method, route, 413, remote, started_at, too_large['error'],
                             request.headers.get('Origin'), host_header)
             return web.json_response(too_large, status=413)
-        # 上传体与插件事件体超过 1 MiB 后转入临时文件，避免同时在 aiohttp 和 Flask 中缓存整份请求。
-        buffer = tempfile.SpooledTemporaryFile(max_size=1024 * 1024) if upload else io.BytesIO()
+        # 上传体与插件事件体超过 1 MiB 后转入临时文件，并通过线程池异步落盘避免阻塞事件循环。
+        spool_threshold = 1024 * 1024
+        buffer = tempfile.SpooledTemporaryFile(max_size=spool_threshold) if upload else io.BytesIO()
         with buffer as body:
             length = 0
             async for chunk in request.content.iter_chunked(64 * 1024):
@@ -941,8 +1010,14 @@ class server(OlivOS.API.Proc_templet):
                     self.log_access(request.method, route, 413, remote, started_at, too_large['error'],
                                     request.headers.get('Origin'), host_header)
                     return web.json_response(too_large, status=413)
-                body.write(chunk)
-            body.seek(0)
+                if upload and (length > spool_threshold or getattr(body, '_rolled', False)):
+                    await asyncio.to_thread(body.write, chunk)
+                else:
+                    body.write(chunk)
+            if upload and getattr(body, '_rolled', False):
+                await asyncio.to_thread(body.seek, 0)
+            else:
+                body.seek(0)
             return await self._dispatch_http(request, body, length)
 
     async def _dispatch_http(self, request, body, length):
@@ -1008,12 +1083,24 @@ class server(OlivOS.API.Proc_templet):
             next_bridge_maintenance = time.monotonic()
             next_stage_maintenance = next_bridge_maintenance + 30
             while not self.stop_event.is_set():
-                for _ in range(256):
+                rx_queue = self.Proc_info.rx_queue
+                if rx_queue is not None:
                     try:
-                        packet = self.Proc_info.rx_queue.get_nowait()
-                    except (queue.Empty, AttributeError):
-                        break
-                    self.consume(packet)
+                        first_packet = await asyncio.to_thread(rx_queue.get, timeout=0.25)
+                    except queue.Empty:
+                        first_packet = None
+                    except Exception:
+                        first_packet = None
+                    if first_packet is not None:
+                        self.consume(first_packet)
+                        for _ in range(255):
+                            try:
+                                packet = rx_queue.get_nowait()
+                            except (queue.Empty, AttributeError):
+                                break
+                            self.consume(packet)
+                else:
+                    await asyncio.sleep(0.25)
                 now = time.monotonic()
                 if now >= next_bridge_maintenance:
                     self.tk_bridge.maintain()
@@ -1025,7 +1112,6 @@ class server(OlivOS.API.Proc_templet):
                         next_stage_maintenance = now + 30
                     finally:
                         self.plugin_fs_lock.release()
-                await asyncio.sleep(self.Proc_info.scan_interval)
         finally:
             self._cancel_pending_accounts()
             self.qr_bind_manager.close()
@@ -1100,7 +1186,10 @@ def forward_packet(packet, proc_dict):
         return
     for proc in list(proc_dict.values()):
         if getattr(proc, 'Proc_type', None) == 'webUI' and proc.Proc_info.rx_queue is not None:
-            proc.Proc_info.rx_queue.put(packet, block=False)
+            try:
+                proc.Proc_info.rx_queue.put(packet, block=False)
+            except queue.Full:
+                pass
 
 
 def listener_valid(active, root):

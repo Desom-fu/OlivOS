@@ -7003,6 +7003,12 @@ dialog a.button-link:focus-visible {
     --page-padding-inline: 14px;
     --page-padding-block: 20px;
   }
+  /* 移动端表单输入保持至少 16px 字号，防止 iOS Safari 聚焦时自动缩放视口。 */
+  input:not([type='checkbox']):not([type='radio']):not([type='range']),
+  select,
+  textarea {
+    font-size: max(16px, 1rem);
+  }
   html:has(#shell:not([hidden])) {
     /* 宿主页禁止横向滚动链触发浏览器返回，不影响纵向滚动或内层横向滚动。 */
     overscroll-behavior-x: contain;

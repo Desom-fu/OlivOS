@@ -43,9 +43,18 @@ _LINK_FALLBACK_ERRNOS = {
 } - {None}
 
 
+def _reject_posix_symlink(path):
+    """POSIX 权限操作前先用 lstat 检查，拒绝通过符号链接篡改任意目标文件权限。"""
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(L10NAPI.t('Unable to restrict the WebUI auth file to the current user'))
+    return st
+
+
 def private_path(path):
     """POSIX 文件权限；Windows 使用仅当前用户可访问的受保护 DACL。"""
     if os.name != 'nt':
+        _reject_posix_symlink(path)
         os.chmod(path, 0o600)
         return
     import win32api
@@ -270,11 +279,13 @@ def auth_path(root, config):
 
 
 def secure_path(path):
-    """读取前把认证文件权限收回当前用户；无法收紧时拒绝使用该文件。"""
+    """读取前把认证文件权限收回当前用户；无法收紧或遇符号链接时拒绝使用该文件。"""
     if os.name != 'nt':
-        if stat.S_IMODE(os.stat(path).st_mode) & 0o077:
+        st = _reject_posix_symlink(path)
+        if stat.S_IMODE(st.st_mode) & 0o077:
             os.chmod(path, 0o600)
-            if stat.S_IMODE(os.stat(path).st_mode) & 0o077:
+            st_after = _reject_posix_symlink(path)
+            if stat.S_IMODE(st_after.st_mode) & 0o077:
                 raise OSError(L10NAPI.t('The WebUI auth file permissions are too broad and cannot be tightened; reset the password locally'))  # noqa: E501
         return
     # Windows 上受保护 DACL 是幂等的；继承来的宽松 ACL 会在这一步被覆盖。

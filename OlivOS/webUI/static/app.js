@@ -1086,6 +1086,7 @@ function renderThemes({ measure = true } = {}) {
   const list = $('theme-list');
   const modeHost = $('theme-mode-switch');
   if (!list || !modeHost || !window.OlivOSThemes) return;
+  window.OlivOSThemes.ensurePreviews?.();
   const current = window.OlivOSThemes.current();
   const title = t('current_theme', { 0: current.name });
   if ($('theme-current').textContent !== title) $('theme-current').textContent = title;
@@ -1574,8 +1575,27 @@ function updateSidebarToggle() {
     toggle.setAttribute('aria-label', label);
     toggle.title = label;
   });
-  if (mobile) sidebar.setAttribute('aria-hidden', String(!state.sidebarOpen));
-  else sidebar.removeAttribute('aria-hidden');
+  if (mobile) {
+    const collapsed = !state.sidebarOpen;
+    if (collapsed && sidebar.contains(document.activeElement)) {
+      document.activeElement?.blur?.();
+    }
+    sidebar.inert = collapsed;
+    if (collapsed) {
+      sidebar.setAttribute('aria-hidden', 'true');
+      sidebar.removeAttribute('role');
+      sidebar.removeAttribute('aria-modal');
+    } else {
+      sidebar.removeAttribute('aria-hidden');
+      sidebar.setAttribute('role', 'dialog');
+      sidebar.setAttribute('aria-modal', 'true');
+    }
+  } else {
+    sidebar.inert = false;
+    sidebar.removeAttribute('aria-hidden');
+    sidebar.removeAttribute('role');
+    sidebar.removeAttribute('aria-modal');
+  }
 }
 function positionPluginPagesFlyout() {
   const rail = $('plugin-pages-rail');
@@ -1679,14 +1699,15 @@ function setSidebarOpen(open, { restoreFocus = true } = {}) {
   state.sidebarOpen = open;
   $('shell').dataset.sidebarOpen = String(open);
   document.body.classList.toggle('sidebar-open', open);
+  if (!open && restoreFocus) {
+    const previous = sidebarReturnFocus;
+    (previous?.isConnected && previous !== document.body ? previous : $('sidebar-toggle'))
+      .focus({ preventScroll: true });
+  }
   updateSidebarToggle();
   if (open) {
     requestAnimationFrame(refreshSidebarScrollbar);
     $('sidebar-close').focus({ preventScroll: true });
-  } else if (restoreFocus) {
-    const previous = sidebarReturnFocus;
-    (previous?.isConnected && previous !== document.body ? previous : $('sidebar-toggle'))
-      .focus({ preventScroll: true });
   }
   if (!open) sidebarReturnFocus = null;
 }
@@ -1928,6 +1949,9 @@ async function login(ev, token = null, ticket = null) {
     $('login').hidden = true;
     $('loading').hidden = true;
     showWithMotion($('shell'), { durationMs: 220 });
+    window.dispatchEvent(new CustomEvent('olivos:auth-changed', {
+      detail: { authenticated: true, page: state.page },
+    }));
     updateBackToTop();
     syncAllSegmentedIndicators({ immediate: true });
     if (state.page === 'logs') renderLogs();
@@ -1935,11 +1959,18 @@ async function login(ev, token = null, ticket = null) {
     startEventStream(result.cursor);
     clearInterval(state.timer);
     state.timer = setInterval(() => {
+      if (document.hidden) {
+        checkCachedLogin();
+        return;
+      }
       if (!isStatusPage(state.page)) {
-        checkAuthentication();
-        if (state.page === 'logs') loadLogDisplay().catch(notifyError);
-        // 账号页要跟着连接状态变，不能只在进入页面那一刻刷一次。
-        if (state.page === 'accounts') refreshStatus().then(() => ensureSession()).catch(notifyError);
+        if (state.page === 'accounts') {
+          // 账号页通过 refreshStatus() 刷新状态并顺带校验证书，避免与 checkAuthentication 重复请求 /api/status。
+          refreshStatus().then(() => ensureSession()).catch(notifyError);
+        } else {
+          checkAuthentication();
+          if (state.page === 'logs') loadLogDisplay().catch(notifyError);
+        }
       }
       checkCachedLogin();
     }, 10000);
@@ -1962,6 +1993,9 @@ async function login(ev, token = null, ticket = null) {
     state.session = '';
     $('shell').hidden = true;
     $('login').hidden = false;
+    window.dispatchEvent(new CustomEvent('olivos:auth-changed', {
+      detail: { authenticated: false, page: null },
+    }));
     $('login-error').textContent = localizeNetworkError(error).message;
   } finally {
     if (generation === state.authGeneration) {
@@ -2072,10 +2106,14 @@ function resetLogin(message = '', kind = 'error', { keepUpdate = false, keepActi
   for (const actionKind of Object.keys(state.actions)) {
     if (actionKind !== keptAction) clearAction(actionKind);
   }
+  pendingStatusRequest = null;
   destroyFrames();
   $('loading').hidden = true;
   $('shell').hidden = true;
   showWithMotion($('login'), { durationMs: 220 });
+  window.dispatchEvent(new CustomEvent('olivos:auth-changed', {
+    detail: { authenticated: false, page: null },
+  }));
   lastStatusCards = null;
   clearingNotifications = false;
   cancelMotion($('notification-list'));
@@ -4259,13 +4297,29 @@ function stopUptimeLoop() {
 }
 let statusRequestId = 0;
 let accountNicknameVersion = 0;
+let pendingStatusRequest = null;
 async function refreshStatus() {
+  const path = state.page === 'performance'
+    ? '/api/status?windows=1'
+    : '/api/status';
+  if (pendingStatusRequest && pendingStatusRequest.path === path) {
+    return pendingStatusRequest.promise;
+  }
+  const requestPromise = _refreshStatusImpl(path);
+  pendingStatusRequest = { path, promise: requestPromise };
+  try {
+    return await requestPromise;
+  } finally {
+    if (pendingStatusRequest?.promise === requestPromise) {
+      pendingStatusRequest = null;
+    }
+  }
+}
+async function _refreshStatusImpl(path) {
   const requestId = ++statusRequestId;
   const nicknameVersion = accountNicknameVersion;
   const startedAt = performance.now();
-  const status = await api(state.page === 'performance'
-    ? '/api/status?windows=1'
-    : '/api/status');
+  const status = await api(path);
   const receivedAt = performance.now();
   // 请求可能重叠：先发的后到会覆盖更新的状态，晚到的旧响应直接丢弃。
   if (requestId !== statusRequestId) return;
@@ -8606,7 +8660,16 @@ function resetMarketState() {
 }
 
 function safeMarketHttpsUrl(value) {
-  return typeof value === 'string' && /^https:\/\/[^\s]+$/i.test(value) ? value : '';
+  if (typeof value !== 'string' || !value || /[\u0000-\u001f\u007f\s]/.test(value)) return '';
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) {
+      return '';
+    }
+    return parsed.href;
+  } catch {
+    return '';
+  }
 }
 
 function sanitizeMarketHost(url) {
@@ -13490,7 +13553,9 @@ async function openTkPreview(panel) {
     $('tk-bridge-status').textContent = t('read_only_preview_use_the_desktop_panel_or');
     preview.revision = result.snapshot.revision;
     renderTkSnapshot(preview, result.snapshot);
-    preview.timer = setInterval(() => refreshTkPreview(preview), 5000);
+    preview.timer = setInterval(() => {
+      if (!document.hidden) refreshTkPreview(preview);
+    }, 5000);
   } catch (error) {
     if (state.tkBridge === preview) $('tk-bridge-status').textContent = error.message;
   }
@@ -14965,8 +15030,31 @@ function entryOfWindow(source) {
     if (entry.frame.contentWindow === source) return entry;
   return null;
 }
+function closeEntryChannel(entry) {
+  if (!entry) return;
+  if (entry.port) {
+    try {
+      entry.port.onmessage = null;
+      entry.port.close();
+    } catch {
+      // 忽略已关闭端口的清理异常。
+    }
+    entry.port = null;
+  }
+  entry.usesPort = false;
+  entry.pinnedOrigin = null;
+}
 function postToFrame(entry, payload) {
-  const target = entry && entry.frame.contentWindow;
+  if (!entry || entry.tainted) return;
+  if (entry.usesPort && entry.port) {
+    try {
+      entry.port.postMessage(payload);
+      return;
+    } catch {
+      // 端口失效时回退到 contentWindow。
+    }
+  }
+  const target = entry.frame.contentWindow;
   if (target) target.postMessage(payload, '*');
 }
 // 保活的插件页面即使被隐藏也会继续跑定时器与轮询，用可见性通知让插件能自行暂停
@@ -14981,6 +15069,7 @@ function touchFrame(key) {
 function destroyFrame(key) {
   const entry = state.frames.get(key);
   if (!entry) return;
+  closeEntryChannel(entry);
   entry.frame.remove();
   state.frames.delete(key);
   const at = state.frameOrder.indexOf(key);
@@ -15042,7 +15131,10 @@ function hideFrames() {
 function destroyFrames() {
   state.pluginPageGeneration++;
   dropExternalFrame();
-  for (const entry of state.frames.values()) entry.frame.remove();
+  for (const entry of state.frames.values()) {
+    closeEntryChannel(entry);
+    entry.frame.remove();
+  }
   state.frames.clear();
   state.frameOrder.length = 0;
   state.requests.clear();
@@ -15070,16 +15162,60 @@ async function openPluginPage(page) {
         pluginPageGeneration !== state.pluginPageGeneration ||
         !hasEmbeddedPluginPage(page.namespace, page.path)) return;
     const filename = routePath.split('/').map(encodeURIComponent).join('/');
+    const src = `/plugin/${encodeURIComponent(page.namespace)}/${filename}`;
     const frame = rawElement('iframe', null, {
       title: page.title || t('plugin_pages'),
-      src: `/plugin/${encodeURIComponent(page.namespace)}/${filename}`,
+      src,
       sandbox: pluginSandbox,
+      referrerpolicy: 'no-referrer',
     });
-    entry = { key, frame, namespace: page.namespace, path: page.path };
+    entry = {
+      key,
+      frame,
+      src,
+      namespace: page.namespace,
+      path: page.path,
+      loadCount: 0,
+      authReloadPending: false,
+      tainted: false,
+      port: null,
+      usesPort: false,
+      pinnedOrigin: null,
+    };
     state.frames.set(key, entry);
     $('plugin-frame-container').append(frame);
-    // 加载完成时补一次可见性，避免刚就绪的页面不知道自己究竟在前台还是后台
-    frame.addEventListener('load', () => postVisibility(entry, state.frame === frame));
+    // 仅允许首次加载与宿主授权的鉴权重载建立桥接信道；意外跳转立即污点化并吊销权限，
+    // 防止沙盒 iframe 跳转到第三方站点后仍以 opaque origin === 'null' 冒充插件页发事件。
+    frame.addEventListener('load', () => {
+      entry.loadCount += 1;
+      const authorizedLoad = entry.loadCount === 1 || entry.authReloadPending;
+      entry.authReloadPending = false;
+      closeEntryChannel(entry);
+      if (!authorizedLoad) {
+        entry.tainted = true;
+        for (const [id, owner] of [...state.requests]) {
+          if (owner === entry.key) state.requests.delete(id);
+        }
+        return;
+      }
+      entry.tainted = false;
+      if (typeof MessageChannel === 'function' && frame.contentWindow) {
+        try {
+          const channel = new MessageChannel();
+          channel.port1.onmessage = (portEv) => {
+            entry.usesPort = true;
+            handlePluginBridgeMessage(entry, portEv.data);
+          };
+          channel.port1.start();
+          entry.port = channel.port1;
+          frame.contentWindow.postMessage({ type: 'olivos:plugin_channel' }, '*', [channel.port2]);
+        } catch {
+          closeEntryChannel(entry);
+        }
+      }
+      // 加载完成时补一次可见性，避免刚就绪的页面不知道自己究竟在前台还是后台
+      postVisibility(entry, state.frame === frame);
+    });
   }
   entry.frame.title = page.title;
   touchFrame(key);
@@ -15094,24 +15230,30 @@ async function openPluginPage(page) {
   rememberPage();
 }
 async function openExternalPage(page) {
+  if (!safeURL(page?.url)) return;
   await navigate('plugin-page');
   hideFrames();
   const title = page.title || t('plugin_pages');
+  let sameOrigin = false;
+  try {
+    sameOrigin = new URL(page.url, location.origin).origin === location.origin;
+  } catch {
+    return;
+  }
   state.externalPage = { url: page.url, title };
   state.externalFrame = rawElement('iframe', null, {
     src: page.url,
     title,
-    sandbox: externalSandbox,
+    // 同源地址绝不授予 allow-same-origin，避免外部页入口读取宿主 localStorage 凭据。
+    sandbox: sameOrigin ? pluginSandbox : externalSandbox,
+    referrerpolicy: 'no-referrer',
   });
   $('plugin-frame-container').append(state.externalFrame);
   rememberPage();
   setPageTitle(title);
 }
-window.addEventListener('message', async (ev) => {
-  if (ev.origin !== 'null') return;
-  const entry = entryOfWindow(ev.source);
-  if (!entry) return;
-  const data = ev.data;
+async function handlePluginBridgeMessage(entry, data) {
+  if (!entry || entry.tainted) return;
   if (data?.type === 'olivos:plugin_auth_required') {
     if (entry.authRetried) {
       notify(t('failed_to_restore_plugin_page_sign_in_close'), { kind: 'error' });
@@ -15120,7 +15262,11 @@ window.addEventListener('message', async (ev) => {
     entry.authRetried = true;
     try {
       await ensureSession(true);
-      if (state.frames.get(entry.key) === entry) entry.frame.src = entry.frame.src;
+      if (state.frames.get(entry.key) === entry && !entry.tainted) {
+        entry.authReloadPending = true;
+        entry.pinnedOrigin = null;
+        entry.frame.src = entry.src;
+      }
     } catch (error) {
       notifyError(error);
     }
@@ -15144,6 +15290,10 @@ window.addEventListener('message', async (ev) => {
   try {
     state.requests.set(data.request_id, entry.key);
     await ensureSession();
+    if (entry.tainted || state.frames.get(entry.key) !== entry) {
+      state.requests.delete(data.request_id);
+      return;
+    }
     await api('/api/plugin_event', {
       method: 'POST',
       body: {
@@ -15162,6 +15312,33 @@ window.addEventListener('message', async (ev) => {
       error: error.message,
     });
   }
+}
+window.addEventListener('message', async (ev) => {
+  if (ev.origin !== 'null') return;
+  const entry = entryOfWindow(ev.source);
+  if (!entry || entry.tainted) return;
+  // 支持 Origin.from(event) 的浏览器可直接区分不同的 opaque origin，阻断加载中途跳转伪造。
+  if (typeof globalThis.Origin?.from === 'function') {
+    let eventOrigin = null;
+    try {
+      eventOrigin = globalThis.Origin.from(ev);
+    } catch {
+      eventOrigin = null;
+    }
+    if (eventOrigin) {
+      if (!entry.pinnedOrigin) {
+        entry.pinnedOrigin = eventOrigin;
+      } else if (
+        typeof entry.pinnedOrigin.isSameOrigin === 'function' &&
+        !entry.pinnedOrigin.isSameOrigin(eventOrigin)
+      ) {
+        entry.tainted = true;
+        closeEntryChannel(entry);
+        return;
+      }
+    }
+  }
+  await handlePluginBridgeMessage(entry, ev.data);
 });
 // 同一个操作在插件页和仪表盘各有一个按钮，禁用状态必须同步。
 function actionButtons(kind) {
@@ -16683,9 +16860,16 @@ document.addEventListener('visibilitychange', () => {
     }
   }
   if (state.tkBridge?.id) refreshTkPreview(state.tkBridge);
-  if (state.token && isStatusPage(state.page)) {
-    if (state.page === 'dashboard') startUptimeLoop();
-    refreshStatus().then(() => ensureSession()).catch(notifyError);
+  if (state.token) {
+    if (isStatusPage(state.page)) {
+      if (state.page === 'dashboard') startUptimeLoop();
+      refreshStatus().then(() => ensureSession()).catch(notifyError);
+    } else if (state.page === 'accounts') {
+      refreshStatus().then(() => ensureSession()).catch(notifyError);
+    } else {
+      checkAuthentication();
+      if (state.page === 'logs') loadLogDisplay().catch(notifyError);
+    }
   }
 });
 for (const id of ['reload-plugins', 'dashboard-reload-plugins', 'plugin-files-reload']) {
@@ -16765,8 +16949,24 @@ window.addEventListener('pagehide', () => {
   revokeExportBlobUrls();
   for (const name of [...state.streams.keys()]) closeStream(name);
   clearInterval(state.timer);
+  state.timer = null;
   clearInterval(state.dashboardTimer);
+  state.dashboardTimer = null;
+  if (state.market?.pollTimer) {
+    clearInterval(state.market.pollTimer);
+    state.market.pollTimer = null;
+  }
+  if (state.tkBridge?.timer) {
+    clearInterval(state.tkBridge.timer);
+    state.tkBridge.timer = null;
+  }
+  if (settingsRawLiveValidateTimer) {
+    clearTimeout(settingsRawLiveValidateTimer);
+    settingsRawLiveValidateTimer = 0;
+  }
+  stopSettingsRedirectCountdown();
   stopUptimeLoop();
+  overlayScrollbarAPI?.dispose?.();
 });
 window.addEventListener('pageshow', (ev) => {
   if (ev.persisted && state.token) login(null, state.token);
@@ -16826,12 +17026,17 @@ window.addEventListener('hashchange', () => {
 
 function initOverlayScrollbars() {
   if (document.getElementById('overlay-scrollbars')) return;
+  const controller = new AbortController();
+  const { signal } = controller;
   const layer = document.createElement('div');
   layer.id = 'overlay-scrollbars';
   layer.setAttribute('aria-hidden', 'true');
   document.body.append(layer);
   const entries = new Map();
   const hideDelay = 900;
+  let scrollFrame = 0;
+  let resizeFrame = 0;
+  const pendingScrollTargets = new Set();
 
   // 显式启用原生滚动条（scrollbar-width 不为 none）的元素会常驻原生条，悬浮层自动让位，
   // 避免同一容器同时出现原生与悬浮两根滚动条。
@@ -17018,38 +17223,61 @@ function initOverlayScrollbars() {
       const startScroll = horizontal ? target.scrollLeft : target.scrollTop;
       thumb.dataset.dragging = 'true';
       thumb.setPointerCapture?.(event.pointerId);
+      let dragFrame = 0;
       const move = (moveEvent) => {
         const delta = (horizontal ? moveEvent.clientX : moveEvent.clientY) - start;
         const ratio = maxScroll / Math.max(1, track - thumbSize);
         if (horizontal) target.scrollLeft = startScroll + delta * ratio;
         else target.scrollTop = startScroll + delta * ratio;
-        show(target);
+        if (!dragFrame) {
+          dragFrame = window.requestAnimationFrame(() => {
+            dragFrame = 0;
+            show(target);
+          });
+        }
       };
       const end = () => {
+        if (dragFrame) {
+          window.cancelAnimationFrame(dragFrame);
+          dragFrame = 0;
+        }
         thumb.dataset.dragging = 'false';
         thumb.removeEventListener('pointermove', move);
         thumb.removeEventListener('pointerup', end);
         thumb.removeEventListener('pointercancel', end);
         show(target);
       };
-      thumb.addEventListener('pointermove', move);
-      thumb.addEventListener('pointerup', end);
-      thumb.addEventListener('pointercancel', end);
-    });
+      thumb.addEventListener('pointermove', move, { signal });
+      thumb.addEventListener('pointerup', end, { signal });
+      thumb.addEventListener('pointercancel', end, { signal });
+    }, { signal });
   }
 
   document.addEventListener('scroll', (event) => {
-    if (event.target instanceof Element) show(event.target);
-  }, true);
+    if (!(event.target instanceof Element)) return;
+    pendingScrollTargets.add(event.target);
+    if (!scrollFrame) {
+      scrollFrame = window.requestAnimationFrame(() => {
+        scrollFrame = 0;
+        const batch = [...pendingScrollTargets];
+        pendingScrollTargets.clear();
+        for (const node of batch) show(node);
+      });
+    }
+  }, { capture: true, passive: true, signal });
   document.addEventListener('pointermove', (event) => {
     if (!entries.size || event.pointerType === 'touch' || sidebarSwipe || state.accountDragging) return;
     pointerX = event.clientX;
     pointerY = event.clientY;
     if (!pointerFrame) pointerFrame = window.requestAnimationFrame(handlePointerMove);
-  }, { passive: true });
+  }, { passive: true, signal });
   window.addEventListener('resize', () => {
-    for (const entry of [...entries.values()]) positionEntry(entry);
-  });
+    if (!entries.size || resizeFrame) return;
+    resizeFrame = window.requestAnimationFrame(() => {
+      resizeFrame = 0;
+      for (const entry of [...entries.values()]) positionEntry(entry);
+    });
+  }, { passive: true, signal });
   function hideEntry(entry) {
     window.clearTimeout(entry.timer);
     entry.hovering = false;
@@ -17071,18 +17299,46 @@ function initOverlayScrollbars() {
       const entry = entries.get(target);
       if (entry) positionEntry(entry);
     },
+    dispose() {
+      controller.abort();
+      if (pointerFrame) {
+        window.cancelAnimationFrame(pointerFrame);
+        pointerFrame = 0;
+      }
+      if (scrollFrame) {
+        window.cancelAnimationFrame(scrollFrame);
+        scrollFrame = 0;
+      }
+      if (resizeFrame) {
+        window.cancelAnimationFrame(resizeFrame);
+        resizeFrame = 0;
+      }
+      pendingScrollTargets.clear();
+      for (const entry of entries.values()) {
+        window.clearTimeout(entry.timer);
+        entry.x?.remove();
+        entry.y?.remove();
+      }
+      entries.clear();
+      layer.remove();
+      overlayScrollbarAPI = null;
+    },
   };
   document.addEventListener('close', (event) => {
     const dialog = event.target;
     if (dialog instanceof Element && dialog.tagName === 'DIALOG') {
       overlayScrollbarAPI?.hide(dialog);
     }
-  }, true);
+  }, { capture: true, signal });
   for (const dialog of document.querySelectorAll('dialog')) {
-    dialog.addEventListener('close', () => overlayScrollbarAPI?.hide(dialog));
+    dialog.addEventListener('close', () => overlayScrollbarAPI?.hide(dialog), { signal });
   }
-  for (const target of document.querySelectorAll('*')) {
-    if (target.scrollTop > 0 || target.scrollLeft > 0) show(target);
+  for (const target of [
+    document.getElementById('page-scroll'),
+    document.querySelector('#sidebar .sidebar-scroll'),
+    document.getElementById('log-output'),
+  ]) {
+    if (target && (target.scrollTop > 0 || target.scrollLeft > 0)) show(target);
   }
 }
 initOverlayScrollbars();
@@ -19111,7 +19367,8 @@ function bindSettingsEvents() {
   };
   rawTextarea.addEventListener('input', onRawTextEdited);
   rawTextarea.addEventListener('keydown', (event) => {
-    if (event.key !== 'Tab' || event.isComposing || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+    // 遵循无障碍规范（WCAG 2.1.2），不拦截 Tab 键以免形成键盘焦点陷阱；改用 Ctrl/Cmd+] 插入 4 空格缩进。
+    if (event.isComposing || event.altKey || !(event.ctrlKey || event.metaKey) || event.key !== ']') return;
     event.preventDefault();
     const start = rawTextarea.selectionStart;
     const end = rawTextarea.selectionEnd;

@@ -42,12 +42,15 @@
     return value && typeof value === 'object' ? localized(value) : String(value ?? '');
   }
 
+  const tokenForbiddenPattern = /[;{}\r\n]|<\/|url\s*\(|@import|expression\s*\(|behavior\s*:|-moz-binding|javascript:|vbscript:|data:/i;
+  const maxTokenLength = 1024;
+
   function validTokens(group) {
     if (!group || typeof group !== 'object') return {};
     const result = {};
     for (const [name, value] of Object.entries(group)) {
       if (!tokenNamePattern.test(name) || typeof value !== 'string') continue;
-      if (/url\s*\(|@import|expression\s*\(/i.test(value)) continue;
+      if (value.length > maxTokenLength || tokenForbiddenPattern.test(value)) continue;
       result[name] = value;
     }
     return result;
@@ -225,11 +228,15 @@
       if (left.builtin !== right.builtin) return left.builtin ? -1 : 1;
       return left.order - right.order || left.id.localeCompare(right.id);
     });
-    injectThemeRules(theme);
+    if (theme.id === themeId) injectThemeRules(theme);
     window.dispatchEvent(new CustomEvent('olivos:themes-changed', {
       detail: { themeId: theme.id, registered: true },
     }));
     return true;
+  }
+
+  function ensurePreviews() {
+    for (const theme of themes) injectThemeRules(theme);
   }
 
   function unregisterTheme(id) {
@@ -255,7 +262,15 @@
     return true;
   }
 
+  function isAuthenticated() {
+    const shell = document.getElementById('shell');
+    const login = document.getElementById('login');
+    if (!shell) return false;
+    return !shell.hidden && (!login || login.hidden);
+  }
+
   function currentPage() {
+    if (!isAuthenticated()) return null;
     const page = document.querySelector('.page:not([hidden])');
     return page?.id || null;
   }
@@ -292,9 +307,12 @@
   }
 
   function behaviorContext(theme, page = currentPage()) {
+    const authenticated = isAuthenticated();
     return {
       themeId: theme.id,
-      page,
+      page: authenticated ? page : null,
+      authenticated,
+      isAuthenticated,
       language: language(),
       t,
       localize: localizedValue,
@@ -369,6 +387,7 @@
   function applyTheme() {
     const theme = currentTheme();
     if (!theme) return;
+    injectThemeRules(theme);
     const scheme = effectiveScheme();
     const dark = scheme === 'dark';
     const forced = theme.scheme !== 'both';
@@ -483,6 +502,7 @@
     }),
     setMode,
     modes: () => [...modes],
+    ensurePreviews,
     register: (definition) => registerDefinition(definition, { builtin: false }),
     unregister: unregisterTheme,
   };
@@ -491,6 +511,13 @@
   window.addEventListener('olivos:page-changed', (event) => {
     const theme = currentTheme();
     if (theme) updateBehavior(theme, event.detail?.page || currentPage());
+  });
+  window.addEventListener('olivos:auth-changed', (event) => {
+    const theme = currentTheme();
+    if (theme) {
+      const authenticated = Boolean(event.detail?.authenticated);
+      updateBehavior(theme, authenticated ? (event.detail?.page || currentPage()) : null);
+    }
   });
   document.addEventListener('DOMContentLoaded', flushPendingRules);
   window.addEventListener('load', flushPendingRules);

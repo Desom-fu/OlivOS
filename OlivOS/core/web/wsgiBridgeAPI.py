@@ -26,6 +26,7 @@ from werkzeug.test import EnvironBuilder
 from werkzeug.wrappers import Response
 
 modelName = 'wsgiBridgeAPI'
+DEFAULT_CLIENT_MAX_SIZE = 16 * 1024 * 1024
 
 
 async def dispatch_request(application, request, body, length, extra_environ=None):
@@ -68,7 +69,8 @@ class WSGIServer(object):
     """
 
     def __init__(self, listener, application, log=None, environ=None,
-                 ssl_context=None, certfile=None, keyfile=None):
+                 ssl_context=None, certfile=None, keyfile=None,
+                 client_max_size=DEFAULT_CLIENT_MAX_SIZE):
         if (
             isinstance(listener, (tuple, list))
             and len(listener) == 2
@@ -83,6 +85,7 @@ class WSGIServer(object):
         self._ssl_context = ssl_context
         self._certfile = certfile
         self._keyfile = keyfile
+        self._client_max_size = DEFAULT_CLIENT_MAX_SIZE if client_max_size is None else int(client_max_size)
         self._lock = threading.Lock()
         self._closed_event = threading.Event()
         self._loop = None
@@ -101,8 +104,7 @@ class WSGIServer(object):
         return asyncio.new_event_loop()
 
     async def _startup(self):
-        # 旧 gevent 服务对请求体没有大小上限，这里保持兼容（0 表示不限制）。
-        app = web.Application(client_max_size=0)
+        app = web.Application(client_max_size=self._client_max_size)
         app.router.add_route('*', '/{path:.*}', self._handle)
         runner = web.AppRunner(app, access_log=None, shutdown_timeout=1.0)
         await runner.setup()
@@ -143,13 +145,25 @@ class WSGIServer(object):
             asyncio.get_running_loop().stop()
 
     async def _handle(self, request):
-        buffer = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)
+        max_size = self._client_max_size
+        if max_size > 0 and request.content_length is not None and request.content_length > max_size:
+            return web.Response(status=413, text='Payload Too Large')
+        spool_threshold = 1024 * 1024
+        buffer = tempfile.SpooledTemporaryFile(max_size=spool_threshold)
         with buffer as body:
             length = 0
             async for chunk in request.content.iter_chunked(64 * 1024):
-                body.write(chunk)
                 length += len(chunk)
-            body.seek(0)
+                if max_size > 0 and length > max_size:
+                    return web.Response(status=413, text='Payload Too Large')
+                if length > spool_threshold or getattr(body, '_rolled', False):
+                    await asyncio.to_thread(body.write, chunk)
+                else:
+                    body.write(chunk)
+            if getattr(body, '_rolled', False):
+                await asyncio.to_thread(body.seek, 0)
+            else:
+                body.seek(0)
             extra_environ = dict(self._environ)
             if 'SERVER_PORT' not in extra_environ and self._bound_port is not None:
                 extra_environ['SERVER_PORT'] = str(self._bound_port)

@@ -18,7 +18,9 @@ _  / / /_  /  __  / __ | / /_  / / /____ \
 # 供盘上无 static 目录的部署形态（pip/打包）回退；源码运行直接服务 OlivOS/webUI/static。
 
 import base64
+import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -69,12 +71,33 @@ def releaseBase64Data(directory):
     return directory
 '''
 
-lines = ['FILES = {']
+asset_hasher = hashlib.sha256()
+raw_assets = {}
 for name in names:
     source = root / 'static' / name
     # 文本统一为 LF，避免 Git 的自动换行转换导致不同平台生成不同资源。
     data = source.read_bytes() if source.suffix == '.png' else source.read_text(encoding='utf-8').encode('utf-8')
-    encoded = base64.b64encode(data).decode('ascii')
+    raw_assets[name] = data
+    if name != 'service-worker.js':
+        asset_hasher.update(name.encode('utf-8'))
+        asset_hasher.update(b'\0')
+        asset_hasher.update(data)
+        asset_hasher.update(b'\0')
+
+asset_version = asset_hasher.hexdigest()[:12]
+if 'service-worker.js' in raw_assets:
+    sw_text = raw_assets['service-worker.js'].decode('utf-8')
+    sw_text = re.sub(
+        r"const CACHE_NAME = 'olivos-webui-[^']+';",
+        f"const CACHE_NAME = 'olivos-webui-{asset_version}';",
+        sw_text,
+        count=1,
+    )
+    raw_assets['service-worker.js'] = sw_text.encode('utf-8')
+
+lines = ['FILES = {']
+for name in names:
+    encoded = base64.b64encode(raw_assets[name]).decode('ascii')
     lines.append(f'    {name!r}: (')
     lines.extend(f'        {encoded[i:i + 100]!r}' for i in range(0, len(encoded), 100))
     lines.append('    ),')
