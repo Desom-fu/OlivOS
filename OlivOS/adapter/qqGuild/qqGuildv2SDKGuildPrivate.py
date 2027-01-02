@@ -14,9 +14,13 @@ _  / / /_  /  __  / __ | / /_  / / /____ \
 @Desc      :   qqGuildv2 频道私信实现
 '''
 
-from .qqGuildv2SDKCommon import *
-# 星号导入不带下划线开头的名字，频道本地图片走 multipart 时要显式导入。
-from .qqGuildv2SDKCommon import _send_channel_multipart
+from .qqGuildv2SDKCommon import (
+    api_templet,
+    get_SDK_bot_info_from_Event,
+    sdkAPIHost,
+    sdkAPIRoute,
+    _send_channel_multipart,
+)
 
 event_action = None
 API = None

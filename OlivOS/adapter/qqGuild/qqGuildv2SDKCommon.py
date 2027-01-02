@@ -51,6 +51,40 @@ modelName = 'qqGuildv2SDK'
 event_action = None
 API = None
 
+_DEFAULT_REQ_REQUEST = req.request
+_DEFAULT_REQ_GET = req.get
+_DEFAULT_DATETIME = datetime
+_HTTP_SESSION_LOCK = threading.Lock()
+_HTTP_SESSION = None
+
+
+def _get_http_session():
+    global _HTTP_SESSION
+    with _HTTP_SESSION_LOCK:
+        if _HTTP_SESSION is None:
+            session = req.Session()
+            adapter = req.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32)
+            session.mount('http://', adapter)
+            session.mount('https://', adapter)
+            _HTTP_SESSION = session
+        return _HTTP_SESSION
+
+
+def _http_request(method, url, **kwargs):
+    if req.request is _DEFAULT_REQ_REQUEST:
+        return _get_http_session().request(method, url, **kwargs)
+    return req.request(method, url, **kwargs)
+
+
+def _quote_route_params(params):
+    quoted = {}
+    for key, val in params.items():
+        if isinstance(val, str):
+            quoted[key] = parse.quote(parse.unquote(val), safe='')
+        else:
+            quoted[key] = val
+    return quoted
+
 
 class intents_T(IntEnum):
     GUILDS = (1 << 0)  # 频道变更
@@ -133,12 +167,15 @@ sdkSubSelfOpenInfoDisabled = set()
 sdkSubSelfOpenInfoInFlight = set()
 sdkSubSelfOpenInfoFile = os.path.join('data', 'qqGuildv2', 'bot_self.json')
 sdkTokenInfo = {}
+_sdkTokenLocks = {}
+_sdkTokenLockGuard = threading.Lock()
 sdkMsgidinfo = {}
 sdkMsgidinfoLock = threading.RLock()
 _qq_passive_pool = _new_qq_passive_pool(sdkMsgidinfoLock)
 _qq_seq_origins = {}
 _qq_pool_permissions = OrderedDict()
-_qq_pool_permission_floor = int(time.time()) - 1
+# 冷启动允许数据库中的历史允许记录水合；仅在条目被淘汰时推进该下界。
+_qq_pool_permission_floor = 0
 _qq_friend_events = OrderedDict()
 _qq_seq_deadlines = []
 sdkEventidinfo = {}
@@ -149,6 +186,7 @@ sdkGroupPassiveLimitLock = threading.RLock()
 sdkDeleteRateInfo = {}
 sdkDeleteRateInfoLock = threading.Lock()
 sdkSelfInfo = {}
+sdkSelfInfoLock = threading.RLock()
 # 富媒体上传 file_info 缓存:同一资源在平台返回的 ttl 内重发时免重复上传。
 sdkResourceUploadInfo = {}
 sdkResourceUploadInfoLock = threading.Lock()
@@ -420,14 +458,26 @@ def sign_qqGuildv2_webhook_validation(secret, event_ts, plain_token):
         return None
 
 
-def verify_qqGuildv2_webhook_signature(secret, timestamp, body, signature):
+_WEBHOOK_EVENT_TS_RE = re.compile(r'^\d{1,16}$')
+_WEBHOOK_PLAIN_TOKEN_RE = re.compile(r'^[A-Za-z0-9_+/=-]{1,128}$')
+
+
+def verify_qqGuildv2_webhook_signature(secret, timestamp, body, signature, max_age_seconds=None):
     try:
         if timestamp is None or signature is None or body is None:
             return False
-        tmp_timestamp = str(timestamp)
+        tmp_timestamp = str(timestamp).strip()
         tmp_signature = str(signature).strip()
         if tmp_timestamp == '' or tmp_signature == '':
             return False
+        if max_age_seconds is not None:
+            if not _WEBHOOK_EVENT_TS_RE.match(tmp_timestamp):
+                return False
+            ts_int = int(tmp_timestamp)
+            if ts_int > 10 ** 11:
+                ts_int = ts_int // 1000
+            if abs(time.time() - ts_int) > float(max_age_seconds):
+                return False
         if type(body) is str:
             body = body.encode('utf-8')
         sig = bytes.fromhex(tmp_signature)
@@ -457,7 +507,17 @@ def get_qqGuildv2_webhook_validation(payload_obj):
         event_ts = data.get('event_ts', None)
         if plain_token is None or event_ts is None:
             return None, None
-        return str(plain_token), str(event_ts)
+        if isinstance(plain_token, bool) or isinstance(event_ts, bool):
+            return None, None
+        plain_token_str = str(plain_token)
+        event_ts_str = str(event_ts)
+        # 严格限制握手字段字符集，保证 event_ts || plain_token 与任意 JSON 对象字节集严格不相交，
+        # 阻断 op=13 未鉴权 Ed25519 签名预言机攻击。
+        if not _WEBHOOK_EVENT_TS_RE.match(event_ts_str):
+            return None, None
+        if not _WEBHOOK_PLAIN_TOKEN_RE.match(plain_token_str):
+            return None, None
+        return plain_token_str, event_ts_str
     except Exception:
         return None, None
 
@@ -728,7 +788,7 @@ class api_templet(object):
 
             payload = json.dumps(obj=tmp_payload_dict)
             send_url_temp = self.host + ':' + str(self.port) + self.route
-            send_url = send_url_temp.format(**tmp_sdkAPIRouteTemp)
+            send_url = send_url_temp.format(**_quote_route_params(tmp_sdkAPIRouteTemp))
             headers = {
                 'Content-Type': 'application/json',
                 'User-Agent': OlivOS.infoAPI.OlivOS_Header_UA
@@ -736,12 +796,12 @@ class api_templet(object):
 
             msg_res = None
             if req_type == 'POST':
-                msg_res = req.request(
+                msg_res = _http_request(
                     "POST", send_url, headers=headers, data=payload,
                     timeout=OlivOS.webTool.OlivOS_http_timeout
                 )
             elif req_type == 'GET':
-                msg_res = req.request(
+                msg_res = _http_request(
                     "GET", send_url, headers=headers,
                     timeout=OlivOS.webTool.OlivOS_http_timeout
                 )
@@ -758,6 +818,9 @@ class api_templet(object):
         self._qq_proactive_blocked = None
         try:
             self.__switch_host()
+            token = getTokenNow(self.bot_info)
+            if not token:
+                return None
             tmp_payload_dict = {}
             tmp_sdkAPIRouteTemp = sdkAPIRouteTemp.copy()
             if self.metadata is not None:
@@ -770,11 +833,11 @@ class api_templet(object):
             payload = json.dumps(obj=tmp_payload_dict)
             # print(payload)
             send_url_temp = self.host + ':' + str(self.port) + self.route
-            send_url = send_url_temp.format(**tmp_sdkAPIRouteTemp) + self._get_query_string()
+            send_url = send_url_temp.format(**_quote_route_params(tmp_sdkAPIRouteTemp)) + self._get_query_string()
             headers = {
                 'Content-Type': 'application/json',
                 'User-Agent': OlivOS.infoAPI.OlivOS_Header_UA,
-                'Authorization': 'QQBot %s' % (getTokenNow(self.bot_info)),
+                'Authorization': 'QQBot %s' % (token),
                 'X-Union-Appid': str(self.bot_info.id)
             }
 
@@ -793,32 +856,32 @@ class api_templet(object):
                 )
                 if self._qq_proactive_blocked is not None:
                     return None
-                msg_res = req.request("POST", send_url, headers=headers, data=payload, timeout=timeout)
+                msg_res = _http_request("POST", send_url, headers=headers, data=payload, timeout=timeout)
             elif req_type == 'GET':
-                msg_res = req.request(
+                msg_res = _http_request(
                     "GET", send_url, headers=headers,
                     timeout=OlivOS.webTool.OlivOS_http_timeout
                 )
             elif req_type == 'DELETE':
                 # 部分 DELETE 接口(如删除频道成员)带请求体,无 data 时不发 body。
                 if self.data is not None:
-                    msg_res = req.request(
+                    msg_res = _http_request(
                         "DELETE", send_url, headers=headers, data=payload,
                         timeout=OlivOS.webTool.OlivOS_http_timeout
                     )
                 else:
-                    msg_res = req.request(
+                    msg_res = _http_request(
                         "DELETE", send_url, headers=headers,
                         timeout=OlivOS.webTool.OlivOS_http_timeout
                     )
             elif req_type in ['PUT', 'PATCH']:
                 if self.data is not None:
-                    msg_res = req.request(
+                    msg_res = _http_request(
                         req_type, send_url, headers=headers, data=payload,
                         timeout=OlivOS.webTool.OlivOS_http_timeout
                     )
                 else:
-                    msg_res = req.request(
+                    msg_res = _http_request(
                         req_type, send_url, headers=headers,
                         timeout=OlivOS.webTool.OlivOS_http_timeout
                     )
@@ -834,6 +897,9 @@ class api_templet(object):
 
 def _send_channel_multipart(bot_info, metadata, data, host, port, route, req_type='POST'):
     try:
+        token = getTokenNow(bot_info)
+        if not token:
+            return None
         if bot_info.model in ['sandbox', 'sandbox_intents']:
             if host == sdkAPIHost['default']:
                 host = sdkAPIHost['sandbox']
@@ -855,16 +921,16 @@ def _send_channel_multipart(bot_info, metadata, data, host, port, route, req_typ
         tmp_payload_dict['file_image'] = data.file_image
         payload = MultipartEncoder(fields=tmp_payload_dict)
         send_url_temp = host + ':' + str(port) + route
-        send_url = send_url_temp.format(**tmp_sdkAPIRouteTemp)
+        send_url = send_url_temp.format(**_quote_route_params(tmp_sdkAPIRouteTemp))
         headers = {
             'Content-Type': payload.content_type,
             'User-Agent': OlivOS.infoAPI.OlivOS_Header_UA,
-            'Authorization': 'QQBot %s' % (getTokenNow(bot_info)),
+            'Authorization': 'QQBot %s' % (token),
             'X-Union-Appid': str(bot_info.id)
         }
         msg_res = None
         if req_type == 'POST':
-            msg_res = req.request(
+            msg_res = _http_request(
                 "POST", send_url, headers=headers, data=payload,
                 timeout=OlivOS.webTool.OlivOS_http_timeout_transfer
             )
@@ -872,6 +938,34 @@ def _send_channel_multipart(bot_info, metadata, data, host, port, route, req_typ
     except Exception:
         traceback.print_exc()
         return None
+
+
+def _get_token_lock(bot_hash):
+    with _sdkTokenLockGuard:
+        lock = _sdkTokenLocks.get(bot_hash)
+        if lock is None:
+            if len(_sdkTokenLocks) >= 512:
+                _sdkTokenLocks.clear()
+            lock = threading.Lock()
+            _sdkTokenLocks[bot_hash] = lock
+        return lock
+
+
+def _token_clock_now():
+    if datetime is not _DEFAULT_DATETIME:
+        return float(datetime.now(timezone.utc).timestamp())
+    return time.monotonic()
+
+
+def _token_remaining_seconds(cached_expiry):
+    if cached_expiry is None or cached_expiry < 0:
+        return -1.0
+    if datetime is not _DEFAULT_DATETIME:
+        return float(cached_expiry) - float(datetime.now(timezone.utc).timestamp())
+    # 兼容测试或外部直接写入的 Unix 墙钟时间戳（> 1e9）；正常运行时统一使用单调时钟免疫 NTP 跳变。
+    if cached_expiry > 1e9:
+        return float(cached_expiry) - datetime.now(timezone.utc).timestamp()
+    return float(cached_expiry) - time.monotonic()
 
 
 def getTokenNow(bot_info: bot_info_T):
@@ -885,75 +979,80 @@ def getTokenNow(bot_info: bot_info_T):
     client_secret = bot_info.access_token
     # 同一个 AppID 重新扫码会更换密钥；旧凭据的令牌不能参与命中或失败回退。
     credential_tag = hashlib.sha256(str(client_secret).encode('utf-8')).digest() if client_secret is not None else None
-    cached_tag, cached_token, cached_expiry = sdkTokenInfo.get(plugin_event_bot_hash, (None, None, -1))
-    if cached_tag != credential_tag:
-        cached_token = None
-    tmpTime = int(datetime.now(timezone.utc).timestamp())
-    if (
-        cached_token is not None
-        and cached_expiry > tmpTime + _policy.sdkTokenRefreshAhead
-    ):
-        # 距过期还早,直接用缓存 token
-        access_token = cached_token
-    else:
-        # 文档建议在过期前 60s 内换取新 token,旧 token 在此期间仍然有效
-        tmp_new_token = None
-        tmp_new_expire_at = -1
-        msg_this = None
-        try:
-            msg_this = API.getAppAccessToken(bot_info)
-            msg_this.data.clientSecret = client_secret
-            msg_this.data.appId = str(bot_info.id)
-            msg_this.do_api_plant()
-            if msg_this.res is not None:
-                raw_obj = init_api_json(msg_this.res)
-                if (
-                    type(raw_obj) is dict
-                    and raw_obj.get('access_token', None) is not None
-                ):
-                    tmp_new_token = raw_obj['access_token']
-                    tmp_new_expire_at = tmpTime + int(raw_obj.get('expires_in', _policy.TOKEN_DEFAULT_TTL))
-            if tmp_new_token is None:
-                _log_qq_api_failure(
-                    msg_this,
-                    operation='get_access_token',
-                    flag_success=False
-                )
-        except Exception:
-            traceback.print_exc()
+    with _get_token_lock(plugin_event_bot_hash):
+        cached_tag, cached_token, cached_expiry = sdkTokenInfo.get(plugin_event_bot_hash, (None, None, -1))
+        if cached_tag != credential_tag:
+            cached_token = None
+        remaining = _token_remaining_seconds(cached_expiry)
+        if (
+            cached_token is not None
+            and remaining > _policy.sdkTokenRefreshAhead
+        ):
+            # 距过期还早,直接用缓存 token
+            access_token = cached_token
+        else:
+            # 文档建议在过期前 60s 内换取新 token,旧 token 在此期间仍然有效
             tmp_new_token = None
-            if msg_this is not None:
-                _log_qq_api_failure(
-                    msg_this,
-                    operation='get_access_token',
-                    flag_success=False
-                )
-        if tmp_new_token is not None:
-            sdkTokenInfo[plugin_event_bot_hash] = (credential_tag, tmp_new_token, tmp_new_expire_at)
-            access_token = tmp_new_token
+            tmp_new_expire_at = -1
+            msg_this = None
+            now_clock = _token_clock_now()
             try:
-                tmp_Proc = None
-                if OlivOS.bootAPI.gLoggerProc is not None:
-                    tmp_Proc = OlivOS.bootAPI.gLoggerProc
-                if OlivOS.pluginAPI.gProc is not None:
-                    tmp_Proc = OlivOS.pluginAPI.gProc
-                log_func = getattr(tmp_Proc, 'log', None)
-                if callable(log_func):
-                    log_func(
-                        2,
-                        OlivOS.L10NAPI.t(
-                            'OlivOS qqGuildv2SDK bot [{0}] refresh TOKEN',
-                            plugin_event_bot_hash,
-                            prefix=modelName)
+                msg_this = API.getAppAccessToken(bot_info)
+                msg_this.data.clientSecret = client_secret
+                msg_this.data.appId = str(bot_info.id)
+                msg_this.do_api_plant()
+                if msg_this.res is not None:
+                    raw_obj = init_api_json(msg_this.res)
+                    if (
+                        type(raw_obj) is dict
+                        and raw_obj.get('access_token', None) is not None
+                    ):
+                        tmp_new_token = raw_obj['access_token']
+                        ttl = int(raw_obj.get('expires_in', _policy.TOKEN_DEFAULT_TTL))
+                        tmp_new_expire_at = now_clock + ttl
+                if tmp_new_token is None:
+                    _log_qq_api_failure(
+                        msg_this,
+                        operation='get_access_token',
+                        flag_success=False
                     )
             except Exception:
                 traceback.print_exc()
-        elif (
-            cached_token is not None
-            and cached_expiry > tmpTime
-        ):
-            # 同一凭据刷新失败但令牌尚未过期时，保留原有回退行为。
-            access_token = cached_token
+                tmp_new_token = None
+                if msg_this is not None:
+                    _log_qq_api_failure(
+                        msg_this,
+                        operation='get_access_token',
+                        flag_success=False
+                    )
+            if tmp_new_token is not None:
+                if len(sdkTokenInfo) >= 512 and plugin_event_bot_hash not in sdkTokenInfo:
+                    sdkTokenInfo.pop(next(iter(sdkTokenInfo)), None)
+                sdkTokenInfo[plugin_event_bot_hash] = (credential_tag, tmp_new_token, tmp_new_expire_at)
+                access_token = tmp_new_token
+                try:
+                    tmp_Proc = None
+                    if OlivOS.bootAPI.gLoggerProc is not None:
+                        tmp_Proc = OlivOS.bootAPI.gLoggerProc
+                    if OlivOS.pluginAPI.gProc is not None:
+                        tmp_Proc = OlivOS.pluginAPI.gProc
+                    log_func = getattr(tmp_Proc, 'log', None)
+                    if callable(log_func):
+                        log_func(
+                            2,
+                            OlivOS.L10NAPI.t(
+                                'OlivOS qqGuildv2SDK bot [{0}] refresh TOKEN',
+                                plugin_event_bot_hash,
+                                prefix=modelName)
+                        )
+                except Exception:
+                    traceback.print_exc()
+            elif (
+                cached_token is not None
+                and _token_remaining_seconds(cached_expiry) > 0
+            ):
+                # 同一凭据刷新失败但令牌尚未过期时，保留原有回退行为。
+                access_token = cached_token
     return access_token
 
 

@@ -20,13 +20,25 @@ from . import qqGuildv2SDKCommon as _common
 
 def _finish_qq_active_result(target_event, api_obj, chat_type, chat_id, result, allow_length_fallback):
     """Post-process an already issued active fallback, preserving the action hooks."""
+    passive_fallback = (result.get('data') or {}).get('passive_fallback')
     result = _common.event_action._retry_qq_send(
-        target_event, api_obj, chat_type, chat_id, None, None, result
+        target_event,
+        api_obj,
+        chat_type,
+        chat_id,
+        None,
+        None,
+        result,
+        allow_after_passive_fallback=True
     )
+    if passive_fallback is not None and isinstance(result.get('data'), dict):
+        result['data'].setdefault('passive_fallback', passive_fallback)
     if allow_length_fallback:
         result = _common.event_action._fallback_qq_length_send(
             target_event, api_obj, chat_type, chat_id, None, None, result
         )
+        if passive_fallback is not None and isinstance(result.get('data'), dict):
+            result['data'].setdefault('passive_fallback', passive_fallback)
     _common.event_action._check_qq_group_send_result_suspect(target_event, chat_type, chat_id, result)
     return result
 
@@ -43,7 +55,7 @@ def _qq_standard_group_fields(response, group_id, data):
 
 def _log_qq_api_failure(api_obj=None, operation='', target_event=None, detail=None, flag_success=None, level=3):
     """统一把失败 API 响应的错误码与原始响应打印到终端，不按错误码白名单过滤。"""
-    if api_obj is None:
+    if api_obj is None or getattr(api_obj, '_qq_failure_logged', False):
         return
     raw_obj = None
     if getattr(api_obj, 'res', None) is not None:
@@ -146,7 +158,14 @@ def _hydrate_qq_pool_permission(bot_hash, chat_type, chat_id):
         return
     stamp = row.get('proactive_msg_updated_at', None) or row.get('bot_state_updated_at', None) or 0
     if isinstance(stamp, (int, float)) and stamp > 0:
-        _common._record_qq_pool_permission(bot_hash, chat_type, chat_id, bool(raw_allowed), int(stamp))
+        with _common.sdkMsgidinfoLock:
+            if key in _common._qq_pool_permissions:
+                return
+            _common._qq_pool_permissions[key] = (int(stamp), bool(raw_allowed))
+            _common._qq_pool_permissions.move_to_end(key)
+            if len(_common._qq_pool_permissions) > _common._policy.sdkMsgidinfoMaxSize:
+                _, (evicted_at, _) = _common._qq_pool_permissions.popitem(last=False)
+                _common._qq_pool_permission_floor = max(_common._qq_pool_permission_floor, evicted_at)
 
 
 @_common._restore_qqguildv2_metadata
@@ -798,7 +817,8 @@ class event_action_common(object):
             # 机器人自己发出的消息也进内容缓存:
             # 频道内用户引用机器人消息时,get_msg 凭该缓存取回内容。
             sent_sender_name = None
-            sent_self_info = _common.sdkSelfInfo.get(target_event.bot_info.hash, None)
+            with _common.sdkSelfInfoLock:
+                sent_self_info = _common.sdkSelfInfo.get(target_event.bot_info.hash, None)
             if isinstance(sent_self_info, dict):
                 sent_sender_name = sent_self_info.get('username', None)
             _common._register_qq_rx_message(
@@ -899,11 +919,11 @@ class event_action_common(object):
         return result.get('data', {}).get('error_code', None)
 
     @_common._restore_qqguildv2_metadata
-    def _should_retry_qq_send(result):
+    def _should_retry_qq_send(result, allow_after_passive_fallback=False):
         """只对平台明确「没有发出去」的失败重试；结果不确定的一律不重试。"""
         if result.get('active', False):
             return False
-        if result.get('data', {}).get('passive_fallback', None) is not None:
+        if not allow_after_passive_fallback and result.get('data', {}).get('passive_fallback', None) is not None:
             return False
         http_status = result.get('data', {}).get('http_status', None)
         # 超时（没有状态码）、5xx、429 都可能其实已经发出去了，重发就是重复刷屏。
@@ -958,15 +978,30 @@ class event_action_common(object):
         )
 
     @_common._restore_qqguildv2_metadata
-    def _retry_qq_send(target_event, api_obj, chat_type, chat_id, msg_id, event_id, result, *, passive_route=None):
+    def _retry_qq_send(
+        target_event,
+        api_obj,
+        chat_type,
+        chat_id,
+        msg_id,
+        event_id,
+        result,
+        *,
+        passive_route=None,
+        allow_after_passive_fallback=False
+    ):
         """发送明确未成功的失败，最多追加三次请求；不确定结果绝不重发。"""
-        if not _common.event_action._should_retry_qq_send(result):
+        if not _common.event_action._should_retry_qq_send(
+            result, allow_after_passive_fallback=allow_after_passive_fallback
+        ):
             return result
         first_code = _common.event_action._qq_send_error_code(result)
         first_result = _common.copy.deepcopy(result)
         current = result
         for attempt, delay in enumerate(_common._policy.qqSendRetryDelays, 1):
-            if not _common.event_action._should_retry_qq_send(current):
+            if not _common.event_action._should_retry_qq_send(
+                current, allow_after_passive_fallback=allow_after_passive_fallback
+            ):
                 break
             _common.time.sleep(delay)
             if passive_route is not None:

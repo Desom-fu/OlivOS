@@ -1390,6 +1390,7 @@ def _qq_group_fetch_member_pages(
     # 全量翻页拉取(每页≤30,cursor 分页),逐页写入持久化缓存。
     initial_cursor = start_cursor if isinstance(start_cursor, str) else ''
     cursor = initial_cursor
+    seen_cursors = {initial_cursor}
     sync_started_at = int(_common.time.time()) if sync_started_at is None else int(sync_started_at)
     external_seen = isinstance(seen, set)
     seen_set = seen if external_seen else set()
@@ -1462,6 +1463,14 @@ def _qq_group_fetch_member_pages(
                     str(bot_hash), str(group_openid), seen_set, sync_started_at
                 )
             return result
+        if next_cursor in seen_cursors:
+            # 防止异常服务端返回重复游标形成分页死循环。
+            result['ok'] = True
+            result['next_cursor'] = ''
+            result['complete'] = False
+            result['truncated'] = True
+            return result
+        seen_cursors.add(next_cursor)
         cursor = next_cursor
         result['next_cursor'] = cursor
     # 达到页数保护上限:已拉到的部分仍然有效,保留最后一次非空游标供后续续翻。
@@ -1563,10 +1572,17 @@ def _qq_group_calibration_tick(now=None, per_tick=None):
     return enqueued
 
 
+_qq_group_bg_stop_event = _common.threading.Event()
+
+
+@_common._restore_qqguildv2_metadata
+def _stop_qq_group_background_threads():
+    _qq_group_bg_stop_event.set()
+
+
 @_common._restore_qqguildv2_metadata
 def _qq_group_calibration_loop():
-    while True:
-        _common.time.sleep(_common._policy.sdkQQGroupCalibrationCheckInterval)
+    while not _qq_group_bg_stop_event.wait(_common._policy.sdkQQGroupCalibrationCheckInterval):
         try:
             _common._qq_group_calibration_tick()
         except Exception:
@@ -1581,6 +1597,7 @@ def _ensure_qq_group_calibration_thread():
     with _common.sdkQQGroupCalibrationLock:
         if _common.sdkQQGroupCalibrationThread is not None and _common.sdkQQGroupCalibrationThread.is_alive():
             return
+        _qq_group_bg_stop_event.clear()
         _common.sdkQQGroupCalibrationThread = _common.threading.Thread(
             target=_common._qq_group_calibration_loop,
             daemon=True,

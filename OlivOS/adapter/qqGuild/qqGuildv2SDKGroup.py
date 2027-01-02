@@ -14,13 +14,28 @@ _  / / /_  /  __  / __ | / /_  / / /____ \
 @Desc      :   qqGuildv2 QQ 群聊实现
 '''
 
-from .qqGuildv2SDKCommon import *
+from datetime import datetime, timedelta, timezone
+
 from OlivOS.core.L10N import L10NAPI
 
 from . import qqGuildv2Policy as _policy
-# 星号导入不会带出下划线开头的名字，这些私有工具函数必须显式导入，
-# 否则群入群申请、成员列表等路径会在运行期抛 NameError。
 from .qqGuildv2SDKCommon import (
+    OlivOS,
+    api_templet,
+    copy,
+    get_SDK_bot_info_from_Event,
+    init_api_json,
+    json,
+    modelName,
+    parse,
+    qqGroupApiDeniedCode,
+    qqStore,
+    sdkAPIHost,
+    sdkAPIRoute,
+    sdkGroupRestrictChatInfo,
+    sdkGroupRestrictChatInfoLock,
+    time,
+    traceback,
     _build_qq_group_member_list_result,
     _check_qq_group_api_denied,
     _do_qq_group_api_request,

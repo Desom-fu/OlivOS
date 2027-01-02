@@ -697,15 +697,16 @@ class event_action_common(object):
     def get_login_info(target_event):
         res_data = _common.OlivOS.contentAPI.api_result_data_template.get_login_info()
         raw_obj = None
+        with _common.sdkSelfInfoLock:
+            cached_self = _common.sdkSelfInfo.get(target_event.bot_info.hash)
         if (
-            target_event.bot_info.hash in _common.sdkSelfInfo
-            and type(_common.sdkSelfInfo[target_event.bot_info.hash]) is dict
-            and 'id' in _common.sdkSelfInfo[target_event.bot_info.hash]
-            and 'username' in _common.sdkSelfInfo[target_event.bot_info.hash]
+            type(cached_self) is dict
+            and 'id' in cached_self
+            and 'username' in cached_self
         ):
             res_data['active'] = True
-            res_data['data']['name'] = str(_common.sdkSelfInfo[target_event.bot_info.hash]['username'])
-            res_data['data']['id'] = str(_common.sdkSelfInfo[target_event.bot_info.hash]['id'])
+            res_data['data']['name'] = str(cached_self['username'])
+            res_data['data']['id'] = str(cached_self['id'])
         else:
             try:
                 this_msg = _common.API.getMe(_common.get_SDK_bot_info_from_Event(target_event))

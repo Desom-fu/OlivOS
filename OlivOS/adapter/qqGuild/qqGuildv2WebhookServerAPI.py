@@ -19,6 +19,7 @@ from flask import current_app
 from flask import request
 from flask import Response
 
+import hashlib
 import http.client
 import json
 import multiprocessing
@@ -28,6 +29,8 @@ import ssl
 import threading
 import time
 import traceback
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 import OlivOS
 
@@ -35,6 +38,15 @@ from . import qqGuildv2Policy as _policy
 from . import qqGuildv2SDKCommon as _sdk_common
 
 modelName = 'qqGuildv2WebhookServerAPI'
+_REAL_THREADING = threading
+_DEFAULT_THREAD_CLASS = threading.Thread
+MAX_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
+WEBHOOK_REPLAY_WINDOW_SECONDS = 300
+WEBHOOK_REPLAY_CACHE_MAX = 4096
+WEBHOOK_VALIDATION_RATE_LIMIT = 30
+WEBHOOK_VALIDATION_RATE_WINDOW = 60.0
+WEBHOOK_DISPATCH_MAX_WORKERS = 16
+WEBHOOK_DISPATCH_MAX_PENDING = 256
 
 
 def get_qqGuildv2_webhook_server_conf():
@@ -386,8 +398,15 @@ class server(OlivOS.API.Proc_templet):
         # 随后重建的新组件 bind 失败——表现就是「热重载不生效、重启进程才正常」。
         self._webhook_server = None
         self._event_dedupe_cache = {}
-        # 子进程 spawn 模式下实例会被 pickle，threading.Lock 在运行期惰性创建。
+        # 子进程 spawn 模式下实例会被 pickle，threading.Lock 与线程池在运行期惰性创建。
         self._event_dedupe_lock = None
+        self._replay_cache = None
+        self._replay_lock = None
+        self._validation_rate = None
+        self._validation_rate_lock = None
+        self._dispatch_executor = None
+        self._dispatch_semaphore = None
+        self._dispatch_lock = None
 
     def _ensure_event_dedupe(self):
         if self._event_dedupe_cache is None:
@@ -395,6 +414,106 @@ class server(OlivOS.API.Proc_templet):
         if self._event_dedupe_lock is None:
             self._event_dedupe_lock = threading.Lock()
         return self._event_dedupe_cache, self._event_dedupe_lock
+
+    def _ensure_security_state(self):
+        if self._replay_cache is None:
+            self._replay_cache = {}
+        if self._replay_lock is None:
+            self._replay_lock = _REAL_THREADING.Lock()
+        if self._validation_rate is None:
+            self._validation_rate = {}
+        if self._validation_rate_lock is None:
+            self._validation_rate_lock = _REAL_THREADING.Lock()
+        if self._dispatch_lock is None:
+            self._dispatch_lock = _REAL_THREADING.Lock()
+
+    def _check_validation_rate_limit(self, appid, remote_addr):
+        self._ensure_security_state()
+        now = time.monotonic()
+        rate_key = (str(appid), str(remote_addr or ''))
+        with self._validation_rate_lock:
+            if len(self._validation_rate) > 1024 and rate_key not in self._validation_rate:
+                stale = [
+                    k for k, q in self._validation_rate.items()
+                    if not q or now - q[-1] > WEBHOOK_VALIDATION_RATE_WINDOW
+                ]
+                for k in stale:
+                    self._validation_rate.pop(k, None)
+                if len(self._validation_rate) > 1024:
+                    self._validation_rate.pop(next(iter(self._validation_rate)), None)
+            bucket = self._validation_rate.setdefault(rate_key, deque())
+            while bucket and now - bucket[0] > WEBHOOK_VALIDATION_RATE_WINDOW:
+                bucket.popleft()
+            if len(bucket) >= WEBHOOK_VALIDATION_RATE_LIMIT:
+                return False
+            bucket.append(now)
+            return True
+
+    def _is_replayed_signature(self, appid, timestamp, signature, raw_body=b''):
+        if not signature:
+            return False
+        self._ensure_security_state()
+        now = time.monotonic()
+        body_digest = hashlib.sha256(raw_body if isinstance(raw_body, bytes) else bytes(raw_body or b'')).digest()
+        replay_key = (str(appid), str(timestamp or ''), str(signature).strip().lower(), body_digest)
+        with self._replay_lock:
+            while self._replay_cache:
+                oldest_key = next(iter(self._replay_cache))
+                if self._replay_cache[oldest_key] <= now:
+                    self._replay_cache.pop(oldest_key, None)
+                else:
+                    break
+            expires_at = self._replay_cache.get(replay_key)
+            if expires_at is not None and expires_at > now:
+                return True
+            self._replay_cache[replay_key] = now + WEBHOOK_REPLAY_WINDOW_SECONDS + 60.0
+            while len(self._replay_cache) > WEBHOOK_REPLAY_CACHE_MAX:
+                self._replay_cache.pop(next(iter(self._replay_cache)), None)
+            return False
+
+    def _submit_dispatch(self, payload_obj, bot_info):
+        self._ensure_security_state()
+        with self._dispatch_lock:
+            if self._dispatch_semaphore is None:
+                self._dispatch_semaphore = _REAL_THREADING.BoundedSemaphore(WEBHOOK_DISPATCH_MAX_PENDING)
+            semaphore = self._dispatch_semaphore
+            thread_cls = getattr(threading, 'Thread', _DEFAULT_THREAD_CLASS)
+            use_custom_thread = thread_cls is not _DEFAULT_THREAD_CLASS
+            executor = None
+            if not use_custom_thread:
+                if self._dispatch_executor is None:
+                    self._dispatch_executor = ThreadPoolExecutor(
+                        max_workers=WEBHOOK_DISPATCH_MAX_WORKERS,
+                        thread_name_prefix='qqguildv2-webhook'
+                    )
+                executor = self._dispatch_executor
+        if not semaphore.acquire(blocking=False):
+            self.log(
+                3,
+                OlivOS.L10NAPI.t(
+                    'OlivOS qqGuildv2 webhook server [{0}] payload error [{1}: {2}]',
+                    self.Proc_config['Flask_name'],
+                    'RuntimeError',
+                    'webhook dispatch queue full',
+                    prefix=modelName)
+            )
+            return
+
+        def _run():
+            try:
+                self._handle_dispatch(payload_obj, bot_info)
+            finally:
+                semaphore.release()
+
+        try:
+            if use_custom_thread:
+                worker = thread_cls(target=_run, daemon=True)
+                worker.start()
+            else:
+                executor.submit(_run)
+        except Exception:
+            semaphore.release()
+            raise
 
     @property
     def webhook_online(self):
@@ -413,6 +532,13 @@ class server(OlivOS.API.Proc_templet):
         if tmp_server is not None:
             try:
                 tmp_server.stop()
+            except Exception:
+                traceback.print_exc()
+        tmp_executor = getattr(self, '_dispatch_executor', None)
+        self._dispatch_executor = None
+        if tmp_executor is not None:
+            try:
+                tmp_executor.shutdown(wait=False)
             except Exception:
                 traceback.print_exc()
 
@@ -607,6 +733,8 @@ class server(OlivOS.API.Proc_templet):
             self.Proc_data['rx_count'] = int(self.Proc_data.get('rx_count', 0)) + 1
         except Exception:
             pass
+        if request.content_length is not None and request.content_length > MAX_WEBHOOK_BODY_BYTES:
+            return Response('', status=413)
         try:
             raw_body = request.get_data(cache=False)
         except Exception as error:
@@ -615,6 +743,8 @@ class server(OlivOS.API.Proc_templet):
             raw_body = b''
         if type(raw_body) is str:
             raw_body = raw_body.encode('utf-8')
+        if len(raw_body) > MAX_WEBHOOK_BODY_BYTES:
+            return Response('', status=413)
         tmp_appid = request.headers.get('X-Bot-Appid', None)
         if path_appid is not None and str(path_appid) != '':
             if tmp_appid is None or str(tmp_appid) == '':
@@ -662,17 +792,22 @@ class server(OlivOS.API.Proc_templet):
         # User-Agent / X-Bot-Appid,不保证携带 X-Signature-*。因此必须优先处理,
         # 否则会被下面的入站验签拦成 401,平台侧表现为「签名校验不通过」。
         if tmp_op == 13:
+            if not self._check_validation_rate_limit(tmp_bot_info.id, request.remote_addr):
+                return Response('', status=429)
             return self._handle_validation(tmp_secret, payload_obj)
-        # 事件推送等入站请求必须通过 Ed25519 验签
+        # 事件推送等入站请求必须通过 Ed25519 验签（含时间戳重放窗口校验）
         tmp_signature = request.headers.get('X-Signature-Ed25519', None)
         tmp_timestamp = request.headers.get('X-Signature-Timestamp', None)
         if not OlivOS.qqGuildv2SDK.verify_qqGuildv2_webhook_signature(
             tmp_secret,
             tmp_timestamp,
             raw_body,
-            tmp_signature
+            tmp_signature,
+            WEBHOOK_REPLAY_WINDOW_SECONDS
         ):
             return self._unauthorized_response('invalid signature [%s]' % str(tmp_bot_info.id))
+        if self._is_replayed_signature(tmp_bot_info.id, tmp_timestamp, tmp_signature, raw_body):
+            return self._ack_response()
         self.log(
             0,
             OlivOS.L10NAPI.t(
@@ -714,19 +849,22 @@ class server(OlivOS.API.Proc_templet):
             # API 请求(自 openid 解析、换取 token),这些请求未设置超时;Flask 路由
             # 跑在桥接的执行器线程里,一次阻塞式 socket I/O 会占住工作线程。所以先
             # 应答 ACK,再把构造与入队交给独立线程处理,避免拖慢 Webhook 响应。
-            tmp_thread = threading.Thread(
-                target=self._handle_dispatch,
-                args=(payload_obj, tmp_bot_info),
-                daemon=True
-            )
-            tmp_thread.start()
+            self._submit_dispatch(payload_obj, tmp_bot_info)
             return self._ack_response()
         return self._ack_response()
 
     def _handle_validation(self, secret, payload_obj):
         plain_token, event_ts = OlivOS.qqGuildv2SDK.get_qqGuildv2_webhook_validation(payload_obj)
         if plain_token is None or event_ts is None:
-            return self._unauthorized_response('invalid validation payload')
+            self.log(
+                3,
+                OlivOS.L10NAPI.t(
+                    'OlivOS qqGuildv2 webhook server [{0}] auth failed [{1}]',
+                    self.Proc_config['Flask_name'],
+                    'invalid validation payload',
+                    prefix=modelName)
+            )
+            return Response('', status=400)
         signature_hex = OlivOS.qqGuildv2SDK.sign_qqGuildv2_webhook_validation(
             secret,
             event_ts,

@@ -76,7 +76,7 @@ def send_recorder(monkeypatch, responses=None):
         for status, body in responses
     ])
     monkeypatch.setattr(common.req, 'request', request)
-    monkeypatch.setattr(common, 'getTokenNow', lambda _: None)
+    monkeypatch.setattr(common, 'getTokenNow', lambda _: 'test-token')
     return request
 
 

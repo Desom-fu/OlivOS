@@ -139,13 +139,13 @@ def _check_and_record_qq_event_dedupe(cache, lock, dedupe_keys, now=None):
     if now is None:
         now = _common.time.monotonic()
     with lock:
-        expired_keys = [
-            cache_key
-            for cache_key, expires_at in cache.items()
-            if expires_at <= now
-        ]
-        for cache_key in expired_keys:
-            cache.pop(cache_key, None)
+        # 缓存按固定 TTL 单调递增写入，头部优先淘汰即可实现均摊 O(1) 过期与限容。
+        while cache:
+            oldest_key = next(iter(cache))
+            if cache[oldest_key] <= now:
+                cache.pop(oldest_key, None)
+            else:
+                break
         is_duplicate = False
         for key in key_list:
             expires_at = cache.get(key, None)
@@ -156,14 +156,8 @@ def _check_and_record_qq_event_dedupe(cache, lock, dedupe_keys, now=None):
         for key in key_list:
             if key not in cache:
                 cache[key] = new_expires_at
-        overflow_size = len(cache) - _common._policy.qqEventDedupeMaxSize
-        if overflow_size > 0:
-            oldest_items = sorted(
-                cache.items(),
-                key=_common._restore_qqguildv2_metadata(lambda cache_item: cache_item[1])
-            )[:overflow_size]
-            for cache_key, _ in oldest_items:
-                cache.pop(cache_key, None)
+        while len(cache) > _common._policy.qqEventDedupeMaxSize:
+            cache.pop(next(iter(cache)), None)
     return is_duplicate
 
 
@@ -1384,8 +1378,11 @@ def get_Event_from_SDK(target_event):
         and 'id' in event_data['user']
         and 'username' in event_data['user']
     ):
-        _common.sdkSelfInfo[plugin_event_bot_hash] = event_data['user']
-    if plugin_event_bot_hash not in _common.sdkSelfInfo:
+        with _common.sdkSelfInfoLock:
+            _common.sdkSelfInfo[plugin_event_bot_hash] = event_data['user']
+    with _common.sdkSelfInfoLock:
+        has_self_info = plugin_event_bot_hash in _common.sdkSelfInfo
+    if not has_self_info:
         tmp_bot_info = _common.bot_info_T(
             target_event.sdk_event.base_info['self_id'],
             target_event.sdk_event.base_info['token']
@@ -1400,16 +1397,18 @@ def get_Event_from_SDK(target_event):
                 and 'id' in api_res_json
                 and 'username' in api_res_json
             ):
-                _common.sdkSelfInfo[plugin_event_bot_hash] = api_res_json
+                with _common.sdkSelfInfoLock:
+                    _common.sdkSelfInfo[plugin_event_bot_hash] = api_res_json
         except Exception:
             _common.traceback.print_exc()
-    if (
-        plugin_event_bot_hash in _common.sdkSelfInfo
-        and type(_common.sdkSelfInfo[plugin_event_bot_hash]) is dict
-        and 'id' in _common.sdkSelfInfo[plugin_event_bot_hash]
-        and 'username' in _common.sdkSelfInfo[plugin_event_bot_hash]
-    ):
-        _common.sdkSubSelfInfo[plugin_event_bot_hash] = str(_common.sdkSelfInfo[plugin_event_bot_hash]['id'])
+    with _common.sdkSelfInfoLock:
+        self_info = _common.sdkSelfInfo.get(plugin_event_bot_hash)
+        if (
+            type(self_info) is dict
+            and 'id' in self_info
+            and 'username' in self_info
+        ):
+            _common.sdkSubSelfInfo[plugin_event_bot_hash] = str(self_info['id'])
     if target_event.sdk_event.payload.data.t == 'READY':
         ready_data = event_data if isinstance(event_data, dict) else {}
         target_event.active = True

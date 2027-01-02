@@ -51,7 +51,9 @@ _default_path = False
 _stop = None
 _worker = None
 _pending_groups = {}
+_pending_groups_by_bot = {}
 _pending_members = {}
+_pending_members_by_group = {}
 _deleted_group_members = set()
 _pending_meta = {}
 _import_changes = None
@@ -177,17 +179,28 @@ def open_db(path=None):
 def close_db():
     """Persist pending writes and stop this instance's maintenance thread."""
     global _connection, _path, _default_path, _stop, _worker
+    worker = None
     with _LOCK:
         if _connection is None:
             return
-        _commit_locked()
-        _stop.set()
-        _connection.close()
-        _connection = None
-        _path = None
-        _default_path = False
-        _stop = None
-        _worker = None
+        db = _connection
+        stop = _stop
+        worker = _worker
+        try:
+            _commit_locked()
+        finally:
+            if stop is not None:
+                stop.set()
+            try:
+                db.close()
+            finally:
+                _connection = None
+                _path = None
+                _default_path = False
+                _stop = None
+                _worker = None
+    if worker is not None and worker is not threading.current_thread() and worker.is_alive():
+        worker.join(timeout=2.0)
 
 
 def _db():
@@ -227,7 +240,9 @@ def _commit_locked():
         db.rollback()
         raise
     _pending_groups.clear()
+    _pending_groups_by_bot.clear()
     _pending_members.clear()
+    _pending_members_by_group.clear()
     _deleted_group_members.clear()
     _pending_meta.clear()
 
@@ -256,7 +271,17 @@ def _changed(kind, key):
         _import_changes.add((kind,) + key)
 
 
-def _upsert(table, keys, fields, allowed, defaults):
+def _set_pending_group(key, row):
+    _pending_groups[key] = row
+    _pending_groups_by_bot.setdefault(key[0], set()).add(key[1])
+
+
+def _set_pending_member(key, row):
+    _pending_members[key] = row
+    _pending_members_by_group.setdefault((key[0], key[1]), set()).add(key[2])
+
+
+def _upsert(table, keys, fields, allowed, defaults, clear_fields=()):
     db = _db()
     key = tuple(keys.values())
     pending = _pending_groups if table == 'groups' else _pending_members
@@ -271,10 +296,16 @@ def _upsert(table, keys, fields, allowed, defaults):
     row.update(defaults)
     row.update({name: value for name, value in fields.items()
                 if name in allowed and value is not None and value != ''})
-    pending[key] = row
+    for name in clear_fields:
+        if name in allowed:
+            row[name] = None
+    if table == 'groups':
+        _set_pending_group(key, row)
+    else:
+        _set_pending_member(key, row)
 
 
-def upsert_group(bot_hash, group_openid, **fields):
+def upsert_group(bot_hash, group_openid, clear_fields=(), **fields):
     now = int(time.time())
     key = (str(bot_hash), str(group_openid))
     if isinstance(fields.get('allow_proactive_msg'), bool):
@@ -284,7 +315,14 @@ def upsert_group(bot_hash, group_openid, **fields):
         defaults = {'last_seen_at': now, 'state': 'active', 'members_state': 'active', 'updated_at': now}
         if old:
             defaults = {'updated_at': now}
-        _upsert('groups', dict(zip(('bot_hash', 'group_openid'), key)), fields, _GROUP_FIELDS, defaults)
+        _upsert(
+            'groups',
+            dict(zip(('bot_hash', 'group_openid'), key)),
+            fields,
+            _GROUP_FIELDS,
+            defaults,
+            clear_fields=clear_fields
+        )
 
 
 def touch_group(bot_hash, group_openid, **fields):
@@ -309,11 +347,12 @@ def remove_group(bot_hash, group_openid):
     key = (str(bot_hash), str(group_openid))
     with _LOCK:
         _db()
-        _pending_groups[key] = None
+        _set_pending_group(key, None)
         _deleted_group_members.add(key)
-        for member_key in list(_pending_members):
-            if member_key[:2] == key:
-                del _pending_members[member_key]
+        member_ids = _pending_members_by_group.pop(key, None)
+        if member_ids:
+            for member_openid in member_ids:
+                _pending_members.pop((key[0], key[1], member_openid), None)
         _changed('removed_group', key)
 
 
@@ -413,15 +452,21 @@ def invalidate_group_bot_state(bot_hash, group_openid, observed_at=None):
         if not changed:
             return False
         row['updated_at'] = now
-        _pending_groups[key] = row
+        _set_pending_group(key, row)
         return True
 
 
-def upsert_member(bot_hash, group_openid, member_openid, **fields):
+def upsert_member(bot_hash, group_openid, member_openid, clear_fields=(), **fields):
     key = (str(bot_hash), str(group_openid), str(member_openid))
     with _LOCK:
-        _upsert('members', dict(zip(('bot_hash', 'group_openid', 'member_openid'), key)),
-                fields, _MEMBER_FIELDS, {'updated_at': int(time.time())})
+        _upsert(
+            'members',
+            dict(zip(('bot_hash', 'group_openid', 'member_openid'), key)),
+            fields,
+            _MEMBER_FIELDS,
+            {'updated_at': int(time.time())},
+            clear_fields=clear_fields
+        )
 
 
 def clear_member_role(bot_hash, group_openid, member_openid, expected_role=None):
@@ -436,7 +481,7 @@ def clear_member_role(bot_hash, group_openid, member_openid, expected_role=None)
         row = dict(old)
         row['member_role'] = None
         row['updated_at'] = int(time.time())
-        _pending_members[key] = row
+        _set_pending_member(key, row)
         return True
 
 
@@ -444,7 +489,7 @@ def remove_member(bot_hash, group_openid, member_openid):
     key = (str(bot_hash), str(group_openid), str(member_openid))
     with _LOCK:
         _db()
-        _pending_members[key] = None
+        _set_pending_member(key, None)
         _changed('removed_member', key)
 
 
@@ -471,12 +516,12 @@ def get_members(bot_hash, group_openid):
         rows = [] if key in _deleted_group_members else db.execute(
             'SELECT * FROM members WHERE bot_hash=? AND group_openid=?', key).fetchall()
         result = {row['member_openid']: dict(row) for row in rows}
-        for member_key, row in _pending_members.items():
-            if member_key[:2] == key:
-                if row is None:
-                    result.pop(member_key[2], None)
-                else:
-                    result[member_key[2]] = dict(row)
+        for member_openid in _pending_members_by_group.get(key, ()):
+            row = _pending_members.get((key[0], key[1], member_openid))
+            if row is None:
+                result.pop(member_openid, None)
+            else:
+                result[member_openid] = dict(row)
         cutoff = time.time() - _policy.STORE_MEMBER_STALE_AGE
         for row in result.values():
             if row.get('bot') is not None:
@@ -490,12 +535,12 @@ def list_seed_groups(bot_hash, limit=_policy.SELF_OPENID_SEED_LIMIT):
         bot_hash = str(bot_hash)
         rows = _db().execute('SELECT * FROM groups WHERE bot_hash=?', (bot_hash,)).fetchall()
         groups = {row['group_openid']: dict(row) for row in rows}
-        for key, row in _pending_groups.items():
-            if key[0] == bot_hash:
-                if row is None:
-                    groups.pop(key[1], None)
-                else:
-                    groups[key[1]] = row
+        for group_openid in _pending_groups_by_bot.get(bot_hash, ()):
+            row = _pending_groups.get((bot_hash, group_openid))
+            if row is None:
+                groups.pop(group_openid, None)
+            else:
+                groups[group_openid] = row
         active = [row for row in groups.values() if row['state'] == 'active']
         active.sort(key=lambda row: (-row['last_seen_at'], row['group_openid']))
         return [row['group_openid'] for row in active[:max(0, int(limit))]]

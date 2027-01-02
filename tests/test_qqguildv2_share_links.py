@@ -25,7 +25,7 @@ def test_generate_url_link_request_and_nested_response(bot, monkeypatch, callbac
     response = {'data': {'url': 'https://example.invalid/share'}}
     request = Mock(return_value=SimpleNamespace(text=json.dumps(response), status_code=200))
     monkeypatch.setattr(common.req, 'request', request)
-    monkeypatch.setattr(common, 'getTokenNow', lambda _: None)
+    monkeypatch.setattr(common, 'getTokenNow', lambda _: 'test-token')
     target = SimpleNamespace(bot_info=bot)
     api = SDK.inde_interface(target, 'qqGuild')
     result = api.generate_url_link(callback_data, flag_log=False)
@@ -59,7 +59,7 @@ def test_generate_url_link_preserves_api_errors(bot, monkeypatch, status, respon
     monkeypatch.setattr(common.req, 'request', Mock(return_value=SimpleNamespace(
         text=json.dumps(response), status_code=status
     )))
-    monkeypatch.setattr(common, 'getTokenNow', lambda _: None)
+    monkeypatch.setattr(common, 'getTokenNow', lambda _: 'test-token')
     result = SDK.event_action.generate_url_link(SimpleNamespace(bot_info=bot))
     assert result['active'] is False
     assert result['data']['http_status'] == status

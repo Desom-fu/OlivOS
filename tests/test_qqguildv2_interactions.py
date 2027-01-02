@@ -363,7 +363,7 @@ def test_button_click_auto_ack_sends_one_success_response(bot, monkeypatch):
 
     request = Mock(side_effect=respond)
     monkeypatch.setattr(common.req, 'request', request)
-    monkeypatch.setattr(common, 'getTokenNow', lambda _: None)
+    monkeypatch.setattr(common, 'getTokenNow', lambda _: 'test-token')
     assert OlivOS.API.Event(interaction(bot, button_body())).active
     assert completed.wait(1)
     assert not OlivOS.API.Event(interaction(bot, button_body())).active
@@ -386,7 +386,7 @@ def test_button_click_indeapi_message_sends_passive_event_id(
     event.bot_info = bot
     request = Mock(return_value=SimpleNamespace(text='{"id":"reply-message"}', status_code=200))
     monkeypatch.setattr(common.req, 'request', request)
-    monkeypatch.setattr(common, 'getTokenNow', lambda _: None)
+    monkeypatch.setattr(common, 'getTokenNow', lambda _: 'test-token')
     monkeypatch.setattr(common, 'sdkMsgidinfo', {})
 
     if markdown:
@@ -411,7 +411,7 @@ def test_button_click_indeapi_message_sends_passive_event_id(
 
 
 def test_rejected_button_event_does_not_borrow_message_pool(bot, monkeypatch):
-    monkeypatch.setattr(common, 'getTokenNow', lambda _: None)
+    monkeypatch.setattr(common, 'getTokenNow', lambda _: 'test-token')
     monkeypatch.setattr(common, '_qq_pool_permissions', common.OrderedDict())
     pool = common._new_qq_passive_pool(common.sdkMsgidinfoLock)
     monkeypatch.setattr(common, '_qq_passive_pool', pool)

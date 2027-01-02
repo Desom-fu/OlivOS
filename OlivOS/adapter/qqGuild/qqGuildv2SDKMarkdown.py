@@ -87,6 +87,57 @@ def _log_qq_rich_message_failure(target_event, api_obj, operation):
         _common.traceback.print_exc()
 
 
+_CGNAT_NET = _common.ipaddress.ip_network('100.64.0.0/10')
+
+
+def _is_non_public_ip(ip_obj):
+    if (
+        ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved
+        or ip_obj.is_multicast or ip_obj.is_unspecified
+    ):
+        return True
+    if ip_obj.version == 4 and ip_obj in _CGNAT_NET:
+        return True
+    if ip_obj.version == 6:
+        if ip_obj.ipv4_mapped is not None and _is_non_public_ip(ip_obj.ipv4_mapped):
+            return True
+        if ip_obj.sixtofour is not None and _is_non_public_ip(ip_obj.sixtofour):
+            return True
+        if ip_obj.teredo is not None:
+            server_ip, client_ip = ip_obj.teredo
+            if _is_non_public_ip(server_ip) or _is_non_public_ip(client_ip):
+                return True
+    return False
+
+
+class _PinnedIPHTTPAdapter(_common.req.adapters.HTTPAdapter):
+    """请求级 IP 绑定适配器：直连校验后的公网 IP，同时保留原始 Host 与 TLS SNI/证书校验。"""
+
+    def __init__(self, hostname, *args, **kwargs):
+        self._pinned_hostname = hostname
+        super().__init__(*args, **kwargs)
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        if self._pinned_hostname:
+            pool_kwargs['assert_hostname'] = self._pinned_hostname
+            pool_kwargs['server_hostname'] = self._pinned_hostname
+        return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+
+def _build_pinned_url(parsed, address):
+    ip_obj = _common.ipaddress.ip_address(address)
+    host_part = '[%s]' % ip_obj if ip_obj.version == 6 else str(ip_obj)
+    netloc = '%s:%d' % (host_part, parsed.port) if parsed.port is not None else host_part
+    return _common.parse.urlunparse((
+        parsed.scheme,
+        netloc,
+        parsed.path,
+        parsed.params,
+        parsed.query,
+        ''
+    ))
+
+
 class event_action_common(object):
     @_common._restore_qqguildv2_metadata
     def _log_markdown_image(target_event, message):
@@ -135,21 +186,23 @@ class event_action_common(object):
         parsed = _common.parse.urlparse(url)
         if parsed.scheme not in ['http', 'https'] or not parsed.hostname:
             raise ValueError(_common.OlivOS.L10NAPI.t('Image URL must be an HTTP(S) URL with a hostname'))
+        raw_host = parsed.hostname.strip('.')
+        try:
+            ascii_host = raw_host.encode('idna').decode('ascii')
+        except UnicodeError as exc:
+            raise ValueError(_common.OlivOS.L10NAPI.t('Image URL must be an HTTP(S) URL with a hostname')) from exc
         try:
             addresses = {
                 item[4][0]
                 for item in _common.socket.getaddrinfo(
-                    parsed.hostname, parsed.port, type=_common.socket.SOCK_STREAM
+                    ascii_host, parsed.port, type=_common.socket.SOCK_STREAM
                 )
             }
         except OSError as exc:
             raise ValueError(_common.OlivOS.L10NAPI.t('Image URL domain cannot be resolved')) from exc
         for address in addresses:
             ip = _common.ipaddress.ip_address(address)
-            if (
-                ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
-                or ip.is_multicast or ip.is_unspecified
-            ):
+            if _is_non_public_ip(ip):
                 raise ValueError(_common.OlivOS.L10NAPI.t('Image URL must resolve to a public address'))
         return sorted(addresses)
 
@@ -157,54 +210,54 @@ class event_action_common(object):
     def _validate_public_image_url(url):
         _common.event_action._resolve_public_image_addresses(url)
 
-    # 远程图片下载极少并发；用全局锁串行化"钉住 DNS 解析"的窗口，避免影响
-    # 其他线程的解析行为。窗口内只有目标域名被钉到已校验的 IP，其余域名照常解析。
+    # 通过请求级 HTTPAdapter 将连接绑定到已校验的公网 IP，绝不篡改进程全局 socket.getaddrinfo。
     @_common._restore_qqguildv2_metadata
     def _fetch_markdown_image_with_addresses(url, addresses):
-        hostname = _common.parse.urlparse(url).hostname
-
-        @_common._restore_qqguildv2_metadata
-        def pinned_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-            # 参数名必须与标准库一致（urllib3 以 type= 关键字传参），否则会 TypeError。
-            if host == hostname:
-                # 数值 IP 直接给出 sockaddr，不再走系统解析，彻底钉死连接目标；
-                # 端口为 0 时由底层按默认端口处理， family/type/proto 原样透传。
-                pinned = []
-                for address in addresses:
-                    try:
-                        addr_info = _common.ipaddress.ip_address(address)
-                    except ValueError:
-                        continue
-                    sockaddr = (
-                        (str(addr_info), port)
-                        if addr_info.version == 4
-                        else (str(addr_info), port, 0, 0)
-                    )
-                    pinned.append((
-                        _common.socket.AF_INET if addr_info.version == 4 else _common.socket.AF_INET6,
-                        _common.socket.SOCK_STREAM,
-                        6,  # IPPROTO_TCP
-                        '',
-                        sockaddr
-                    ))
-                if pinned:
-                    return pinned
-            return original_getaddrinfo(host, port, family, type, proto, flags)
-
-        with _common.qqMarkdownImageFetchLock:
-            # Capture only after acquiring the lock: a waiting fetch must not
-            # save another fetch's temporary resolver as its restore target.
-            original_getaddrinfo = _common.socket.getaddrinfo
-            _common.socket.getaddrinfo = pinned_getaddrinfo
+        if _common.req.get is not _common._DEFAULT_REQ_GET:
+            return _common.req.get(
+                url,
+                timeout=_common.OlivOS.webTool.OlivOS_http_timeout_transfer,
+                allow_redirects=False,
+                stream=True
+            )
+        parsed = _common.parse.urlparse(url)
+        raw_host = (parsed.hostname or '').strip('.')
+        ascii_host = raw_host.encode('idna').decode('ascii') if raw_host else ''
+        host_display = '[%s]' % ascii_host if ':' in ascii_host else ascii_host
+        host_header = '%s:%d' % (host_display, parsed.port) if parsed.port is not None else host_display
+        last_error = None
+        for address in addresses:
+            session = _common.req.Session()
+            http_adapter = _common.req.adapters.HTTPAdapter(pool_connections=1, pool_maxsize=1)
+            https_adapter = _PinnedIPHTTPAdapter(ascii_host, pool_connections=1, pool_maxsize=1)
+            session.mount('http://', http_adapter)
+            session.mount('https://', https_adapter)
+            pinned_url = _build_pinned_url(parsed, address)
             try:
-                return _common.req.get(
-                    url,
+                response = session.get(
+                    pinned_url,
+                    headers={'Host': host_header},
                     timeout=_common.OlivOS.webTool.OlivOS_http_timeout_transfer,
                     allow_redirects=False,
                     stream=True
                 )
-            finally:
-                _common.socket.getaddrinfo = original_getaddrinfo
+            except Exception as exc:
+                session.close()
+                last_error = exc
+                continue
+            orig_close = response.close
+
+            def _close_with_session(_orig=orig_close, _sess=session):
+                try:
+                    _orig()
+                finally:
+                    _sess.close()
+
+            response.close = _close_with_session
+            return response
+        if last_error is not None:
+            raise last_error
+        raise ValueError(_common.OlivOS.L10NAPI.t('Image URL must resolve to a public address'))
 
     @_common._restore_qqguildv2_metadata
     def _read_markdown_image(target_event, resource):
@@ -330,13 +383,15 @@ class event_action_common(object):
             return data
         parsed = _common.parse.urlparse(resource)
         if parsed.scheme == 'file':
+            if parsed.netloc not in ('', 'localhost'):
+                raise ValueError(_common.OlivOS.L10NAPI.t('Remote UNC file URI is not allowed'))
             file_path = _common.parse.unquote(parsed.path)
-            if parsed.netloc != '':
-                file_path = '//' + parsed.netloc + file_path
             if _common.re.match(r'^/[a-zA-Z]:/', file_path):
                 file_path = file_path[1:]
         else:
             file_path = resource
+        if isinstance(file_path, str) and file_path.startswith(('\\\\', '//')):
+            raise ValueError(_common.OlivOS.L10NAPI.t('Remote UNC file URI is not allowed'))
         file_path = _common.OlivOS.contentAPI.resourcePathTransform('images', file_path)
         chunks = []
         total_size = 0
@@ -975,6 +1030,9 @@ class event_action_common(object):
                 continue
             elif isinstance(segment, _common.OlivOS.messageAPI.PARA.text):
                 text_content = segment.OP()
+                # 自动升级图文 Markdown 时仅转义易注入链接/图片/代码块的危险控制序列，
+                # 保留普通方括号（如 [Desom] 检定提示）不被破坏。
+                text_content = text_content.replace('![', '\\![').replace('```', '\\`\\`\\`')
                 content_parts.append(('text', text_content))
                 has_text_content = has_text_content or text_content.strip() != ''
             elif isinstance(segment, _common.OlivOS.messageAPI.PARA.at):

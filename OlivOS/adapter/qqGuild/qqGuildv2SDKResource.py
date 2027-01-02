@@ -119,29 +119,55 @@ class event_action_common(object):
                 return data_value
         return None
 
-    # 读取 OlivOS 支持的 base64、data URI、file URI 或本地资源
+    # 读取 OlivOS 支持的 base64、data URI、file URI 或本地资源（禁止 UNC 远程共享并限制最大体积）
     @_common._restore_qqguildv2_metadata
-    def _get_local_resource_data(url: str, type_path: str = 'images'):
+    def _get_local_resource_data(url: str, type_path: str = 'images', max_size: int = 50 * 1024 * 1024):
         if url.startswith('base64://'):
-            return _common.base64.b64decode(url[9:].encode('utf-8'))
+            encoded = url[9:]
+            if len(encoded) > max_size * 2:
+                raise ValueError('local resource exceeds size limit')
+            data = _common.base64.b64decode(encoded.encode('utf-8'))
+            if len(data) > max_size:
+                raise ValueError('local resource exceeds size limit')
+            return data
         if url.startswith('data:') and ',' in url:
             data_meta, data_raw = url.split(',', 1)
             if data_meta.endswith(';base64'):
-                return _common.base64.b64decode(data_raw.encode('utf-8'))
-            return _common.parse.unquote_to_bytes(data_raw)
+                if len(data_raw) > max_size * 2:
+                    raise ValueError('local resource exceeds size limit')
+                data = _common.base64.b64decode(data_raw.encode('utf-8'))
+            else:
+                data = _common.parse.unquote_to_bytes(data_raw)
+            if len(data) > max_size:
+                raise ValueError('local resource exceeds size limit')
+            return data
 
         url_parsed = _common.parse.urlparse(url)
         if url_parsed.scheme == 'file':
+            if url_parsed.netloc not in ('', 'localhost'):
+                raise ValueError('remote UNC file URI is not allowed')
             file_path = _common.parse.unquote(url_parsed.path)
-            if url_parsed.netloc != '':
-                file_path = '//' + url_parsed.netloc + file_path
             if _common.re.match(r'^/[a-zA-Z]:/', file_path):
                 file_path = file_path[1:]
         else:
             file_path = url
+        if isinstance(file_path, str) and file_path.startswith(('\\\\', '//')):
+            raise ValueError('remote UNC file URI is not allowed')
         file_path = _common.OlivOS.contentAPI.resourcePathTransform(type_path, file_path)
+        if _common.os.path.getsize(file_path) > max_size:
+            raise ValueError('local resource exceeds size limit')
+        chunks = []
+        total = 0
         with open(file_path, 'rb') as file_obj:
-            return file_obj.read()
+            while True:
+                chunk = file_obj.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_size:
+                    raise ValueError('local resource exceeds size limit')
+                chunks.append(chunk)
+        return b''.join(chunks)
 
     # 频道远程图片走 image，本地/二进制图片走 file_image 表单字段
     @_common._restore_qqguildv2_metadata

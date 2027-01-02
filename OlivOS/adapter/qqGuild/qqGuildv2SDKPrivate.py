@@ -14,7 +14,11 @@ _  / / /_  /  __  / __ | / /_  / / /____ \
 @Desc      :   qqGuildv2 QQ 单聊实现
 '''
 
-from .qqGuildv2SDKCommon import *
+from .qqGuildv2SDKCommon import (
+    api_templet,
+    sdkAPIHost,
+    sdkAPIRoute,
+)
 
 event_action = None
 API = None

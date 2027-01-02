@@ -52,11 +52,29 @@ class server(OlivOS.API.Proc_templet):
             'ws_item': None
         }
         self.Proc_data['platform_bot_info_dict'] = None
+        self._stop_event = None
+
+    def _ensure_stop_event(self):
+        if self._stop_event is None:
+            self._stop_event = threading.Event()
+        return self._stop_event
+
+    def on_terminate(self):
+        self._ensure_stop_event().set()
+        self.Proc_data['extend_data']['pulse_interval'] = None
+        ws_obj = self.Proc_data['extend_data'].get('ws_obj')
+        if ws_obj is not None:
+            try:
+                ws_obj.close()
+            except Exception:
+                pass
 
     def run(self):
+        stop_event = self._ensure_stop_event()
+        stop_event.clear()
         self.log(2, OlivOS.L10NAPI.t('OlivOS {0} link server [{1}] is running', 'qqGuild', self.Proc_name))
         tmp_fail_count = 0
-        while True:
+        while not stop_event.is_set():
             api_obj = OlivOS.qqGuildv2SDK.API.getGateway(
                 OlivOS.qqGuildv2SDK.get_SDK_bot_info_from_Plugin_bot_info(
                     self.Proc_data['bot_info_dict']
@@ -90,8 +108,10 @@ class server(OlivOS.API.Proc_templet):
                         'OlivOS {0} link server [{1}] websocket retry in {2}s',
                         'qqGuild', self.Proc_name, tmp_backoff_interval)
                 )
-                time.sleep(tmp_backoff_interval)
-            time.sleep(self.Proc_info.scan_interval)
+                if stop_event.wait(tmp_backoff_interval):
+                    break
+            if stop_event.wait(self.Proc_info.scan_interval):
+                break
 
     def on_message(self, ws, message):
         try:
@@ -164,7 +184,9 @@ class server(OlivOS.API.Proc_templet):
                     ).dump()
                 threading.Thread(
                     target=self.run_pulse,
-                    args=()
+                    args=(),
+                    daemon=True,
+                    name='qqguildv2-pulse'
                 ).start()
                 ws.send(tmp_data)
                 if flag_resume:
@@ -209,12 +231,14 @@ class server(OlivOS.API.Proc_templet):
             'OlivOS {0} link server [{1}] websocket link start', 'qqGuild', self.Proc_name))
 
     def run_pulse(self):
+        stop_event = self._ensure_stop_event()
         tmp_ws_item = self.Proc_data['extend_data']['ws_item']
-        while self.Proc_data['extend_data']['pulse_interval'] is not None:
+        while self.Proc_data['extend_data']['pulse_interval'] is not None and not stop_event.is_set():
             tmp_pulse_interval = self.Proc_data['extend_data']['pulse_interval']
             if tmp_pulse_interval > _policy.LINK_HEARTBEAT_SEND_AHEAD:
                 tmp_pulse_interval -= _policy.LINK_HEARTBEAT_SEND_AHEAD
-            time.sleep(tmp_pulse_interval)
+            if stop_event.wait(tmp_pulse_interval):
+                return
             tmp_data = OlivOS.qqGuildv2SDK.PAYLOAD.sendHeartbeat(
                 self.Proc_data['extend_data']['last_s']
             ).dump()

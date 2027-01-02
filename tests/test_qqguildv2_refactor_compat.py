@@ -470,59 +470,50 @@ def test_common_classes_keep_original_direct_bases(qq, path):
 
 
 @pytest.mark.parametrize('request_raises', [False, True], ids=['success', 'request-error'])
-def test_two_image_fetches_restore_original_resolver_after_lock_contention(qq, monkeypatch, request_raises):
-    '''A 已钉住 DNS 时 B 开始等待同一把锁；B 不得捕获 A 的临时 resolver。'''
-    a_fetching = threading.Event()
-    b_contending = threading.Event()
+def test_two_image_fetches_pin_ip_per_request_without_mutating_socket_resolver(qq, monkeypatch, request_raises):
+    '''并发图片抓取通过请求级 HTTPAdapter 直连钉住的公网 IP，绝不篡改全局 socket.getaddrinfo。'''
+    barrier = threading.Barrier(2)
     errors = []
     results = {}
     observations = {}
-    delegated = []
-    sentinel = object()
+    original_getaddrinfo = socket.getaddrinfo
 
-    def original_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-        delegated.append((host, port, family, type, proto, flags))
-        return sentinel
-
-    fake_socket = SimpleNamespace(
-        getaddrinfo=original_getaddrinfo, AF_INET=socket.AF_INET, AF_INET6=socket.AF_INET6,
-        SOCK_STREAM=socket.SOCK_STREAM,
-    )
-
-    class ContendedLock:
+    class FakeSession:
         def __init__(self):
-            self.lock = threading.Lock()
+            self.adapters = {}
+            self.closed = False
 
-        def __enter__(self):
-            if threading.current_thread().name == 'image-fetch-B':
-                b_contending.set()
-            self.lock.acquire()
-            return self
+        def mount(self, prefix, adapter):
+            self.adapters[prefix] = adapter
 
-        def __exit__(self, *args):
-            self.lock.release()
+        def get(self, pinned_url, **kwargs):
+            # 两次请求必须能真正并发执行，且全局 socket.getaddrinfo 始终保持原样
+            assert socket.getaddrinfo is original_getaddrinfo
+            host_header = kwargs['headers']['Host']
+            label = 'A' if host_header == 'image-a.example.invalid' else 'B'
+            assert kwargs['allow_redirects'] is False
+            assert kwargs['stream'] is True
+            observations[label] = (
+                pinned_url,
+                host_header,
+                getattr(self.adapters.get('https://'), '_pinned_hostname', None),
+            )
+            barrier.wait(timeout=5)
+            if request_raises:
+                raise RuntimeError('offline image request failure')
+            return SimpleNamespace(label=label, close=lambda: None)
 
-    def get(url, **kwargs):
-        label = 'A' if 'image-a.example.invalid' in url else 'B'
-        host = 'image-a.example.invalid' if label == 'A' else 'image-b.example.invalid'
-        resolver = fake_socket.getaddrinfo
-        observations[label] = resolver(host, 443, type=socket.SOCK_STREAM)
-        assert kwargs['allow_redirects'] is False
-        assert kwargs['stream'] is True
-        assert resolver('unrelated.example.invalid', 443, type=socket.SOCK_STREAM) is sentinel
-        if label == 'A':
-            a_fetching.set()
-            assert b_contending.wait(5), 'B did not reach the fetch lock'
-        else:
-            # B 不应继续为 A 的域名使用已经失效的临时钉住函数。
-            results['delegated_a'] = resolver('image-a.example.invalid', 443, type=socket.SOCK_STREAM)
-        if request_raises:
-            raise RuntimeError('offline image request failure')
-        return label
+        def close(self):
+            self.closed = True
 
-    monkeypatch.setattr(qq.common, 'socket', fake_socket)
-    monkeypatch.setattr(qq.common, 'req', SimpleNamespace(get=get))
-    monkeypatch.setattr(qq.common, 'qqMarkdownImageFetchLock', ContendedLock())
+    sessions = []
+
+    def make_session():
+        sess = FakeSession()
+        sessions.append(sess)
+        return sess
+
+    monkeypatch.setattr(qq.common.req, 'Session', make_session)
 
     def fetch(label, address):
         try:
@@ -534,28 +525,23 @@ def test_two_image_fetches_restore_original_resolver_after_lock_contention(qq, m
     a = threading.Thread(target=fetch, args=('A', '8.8.8.8'), name='image-fetch-A', daemon=True)
     b = threading.Thread(target=fetch, args=('B', '1.1.1.1'), name='image-fetch-B', daemon=True)
     a.start()
-    try:
-        assert a_fetching.wait(5), 'A did not install the pinned resolver: %r' % errors
-        b.start()
-    finally:
-        # 即使测试前置断言失败也释放 A，不能遗留运行线程或真实 socket 补丁。
-        if b.ident is None:
-            b_contending.set()
-        a.join(5)
-        if b.ident is not None:
-            b.join(5)
+    b.start()
+    a.join(5)
+    b.join(5)
     assert not a.is_alive() and not b.is_alive(), 'image fetch threads did not finish'
+    assert socket.getaddrinfo is original_getaddrinfo
     if request_raises:
         assert len(errors) == 2
         assert all(isinstance(exc, RuntimeError) for _, exc in errors)
+        assert all(sess.closed for sess in sessions)
     else:
         assert errors == []
-        assert results['A'] == 'A' and results['B'] == 'B'
-    assert observations['A'][0][4] == ('8.8.8.8', 443)
-    assert observations['B'][0][4] == ('1.1.1.1', 443)
-    assert delegated
-    assert fake_socket.getaddrinfo is original_getaddrinfo, 'B restored A\'s temporary DNS resolver'
-    assert results['delegated_a'] is sentinel
+        assert results['A'].label == 'A' and results['B'].label == 'B'
+        results['A'].close()
+        results['B'].close()
+        assert all(sess.closed for sess in sessions)
+    assert observations['A'] == ('https://8.8.8.8/image.png', 'image-a.example.invalid', 'image-a.example.invalid')
+    assert observations['B'] == ('https://1.1.1.1/image.png', 'image-b.example.invalid', 'image-b.example.invalid')
 
 
 @pytest.mark.parametrize('failure', ['invalid-length', 'stream-error'])

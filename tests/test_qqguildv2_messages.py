@@ -73,7 +73,7 @@ def mock_send_responses(monkeypatch, responses):
         for status, body in responses
     ])
     monkeypatch.setattr(common.req, 'request', request)
-    monkeypatch.setattr(common, 'getTokenNow', lambda _: None)
+    monkeypatch.setattr(common, 'getTokenNow', lambda _: 'test-token')
     monkeypatch.setattr(common, 'sdkMsgidinfo', {})
     return request
 
