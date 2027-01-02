@@ -188,7 +188,7 @@ def handle_open_webview_page(ctx, packet):
                     page_conf = ctx.models[model_name]
                     if 'webview_page' == page_conf['type']:
                         proc_name = '%s+%s' % (page_conf['name'], packet.key['target']['name'])
-                        if page_conf['name'] not in ctx.procs:
+                        if proc_name not in ctx.procs:
                             page_proc = OlivOS.webviewUIAPI.page(
                                 Proc_name=proc_name,
                                 scan_interval=page_conf['interval'],
@@ -226,7 +226,7 @@ def handle_open_tx_turing_page(ctx, packet):
                     page_conf = ctx.models[model_name]
                     if 'tx_turingTest_webview_page' == page_conf['type']:
                         proc_name = '%s+%s' % (page_conf['name'], packet.key['target']['name'])
-                        if page_conf['name'] not in ctx.procs:
+                        if proc_name not in ctx.procs:
                             page_proc = OlivOS.libEXEModelAPI.txTuringTestPage(
                                 Proc_name=proc_name,
                                 scan_interval=page_conf['interval'],

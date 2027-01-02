@@ -180,7 +180,7 @@ def load_boot_config(basic_conf_path, patch_conf_path, preload_print=None, langu
     except Exception:
         print_fn('init config from [%s] ... not hit' % basic_conf_path)
         ensure_dir('./conf')
-        basic_conf = bootDataAPI.default_Conf
+        basic_conf = copy.deepcopy(bootDataAPI.default_Conf)
         print_fn('init config from default ... done')
     else:
         print_fn('init config from [%s] ... done' % basic_conf_path)

@@ -87,8 +87,8 @@ def test_obv12_parses_and_serializes_every_supported_segment():
         {'type': 'mention', 'data': {'user_id': '42'}},
         {'type': 'mention_all', 'data': {}},
         {'type': 'image', 'data': {'file_id': 'image.png', 'url': 'https://example.invalid/i', 'flush': True}},
-        {'type': 'record', 'data': {'file_id': 'voice.amr'}},
-        {'type': 'record', 'data': {'file_id': 'audio.mp3'}},
+        {'type': 'voice', 'data': {'file_id': 'voice.amr'}},
+        {'type': 'voice', 'data': {'file_id': 'audio.mp3'}},
         {'type': 'video', 'data': {'file_id': 'video.mp4'}},
         {'type': 'location', 'data': {'latitude': 1, 'longitude': 2, 'title': 'T', 'content': 'C'}},
         {'type': 'face', 'data': {'id': '9'}},
@@ -289,11 +289,14 @@ def test_code_parser_preserves_order_and_equals_inside_values():
 
 
 def test_unclosed_code_segment_is_preserved_as_text():
-    """未闭合代码段必须原样保留为文本，不能部分转换或丢弃。"""
+    """未闭合代码段必须原样保留为文本，且再次序列化为 CQ 串时应转义防注入。"""
 
     message = Message_templet('old_string', 'a[CQ:face,id=1')
     assert message.active and _segment_types(message) == ['text', 'text']
-    assert message.get('old_string') == 'a[CQ:face,id=1'
+    assert message.data[1].data['text'] == '[CQ:face,id=1'
+    assert message.get('old_string') == 'a&#91;CQ:face,id=1'
+    reparsed = Message_templet('old_string', message.get('old_string'))
+    assert reparsed.data[0].data['text'] == 'a[CQ:face,id=1'
 
 
 def test_segment_serializers_cover_cq_op_and_platform_specific_syntax():

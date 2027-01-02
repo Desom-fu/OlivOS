@@ -20,6 +20,48 @@ import re
 
 import traceback
 
+_CQ_TEXT_ENTITY_RE = re.compile(r'&(amp;|#91;|#93;)')
+_CQ_PARAM_ENTITY_RE = re.compile(r'&(amp;|#91;|#93;|#44;)')
+_KAIHEILA_MET_RE = re.compile(r'\(met\)(\d+)\(met\)')
+_KAIHEILA_ESC_RE = re.compile(r'\\(.)')
+_DISCORD_AT_RE = re.compile(r'<@(\d+)>')
+_XIAOHEIHE_AT_RE = re.compile(r'@\{id:(\d+)\}')
+
+
+def escape_code_text(text: str, code_key: str) -> str:
+    value = str(text)
+    value = _CQ_TEXT_ENTITY_RE.sub(r'&amp;\1', value)
+    prefix = '[' + code_key + ':'
+    if prefix in value:
+        value = value.replace(prefix, '&#91;' + code_key + ':')
+    return value
+
+
+def unescape_code_text(text: str) -> str:
+    value = str(text)
+    if '&' not in value:
+        return value
+    return value.replace('&#91;', '[').replace('&#93;', ']').replace('&amp;', '&')
+
+
+def escape_code_param(value: str) -> str:
+    text = str(value)
+    text = _CQ_PARAM_ENTITY_RE.sub(r'&amp;\1', text)
+    return text.replace('[', '&#91;').replace(']', '&#93;').replace(',', '&#44;')
+
+
+def unescape_code_param(value: str) -> str:
+    text = str(value)
+    if '&' not in text:
+        return text
+    return (
+        text.replace('&#44;', ',')
+        .replace('&#91;', '[')
+        .replace('&#93;', ']')
+        .replace('&amp;', '&')
+    )
+
+
 # platform sdk model
 dictMessageType = {
     'wechat': {
@@ -218,37 +260,23 @@ class Message_templet(object):
         elif get_type == 'olivos_para':
             res = self
         elif get_type == 'olivos_string':
-            res = ''
-            for data_this in self.data:
-                res += data_this.OP()
+            res = self._join_code_segments('OP')
         elif get_type == 'obv12_para':
             res = []
             for data_this in self.data:
                 res.append(data_this.OBV12())
         elif get_type == 'old_string':
-            res = ''
-            for data_this in self.data:
-                res += data_this.CQ()
+            res = self._join_code_segments('CQ')
         elif get_type == 'fanbook_string':
-            res = ''
-            for data_this in self.data:
-                res += data_this.fanbook()
+            res = ''.join(data_this.fanbook() for data_this in self.data)
         elif get_type == 'dodo_string':
-            res = ''
-            for data_this in self.data:
-                res += data_this.dodo()
+            res = ''.join(data_this.dodo() for data_this in self.data)
         elif get_type in ['qqGuild_string', 'qqGuildv2_string']:
-            res = ''
-            for data_this in self.data:
-                res += data_this.OP()
+            res = self._join_code_segments('OP')
         elif get_type == 'kaiheila_string':
-            res = ''
-            for data_this in self.data:
-                res += data_this.kaiheila()
+            res = ''.join(data_this.kaiheila() for data_this in self.data)
         elif get_type == 'xiaoheihe_string':
-            res = ''
-            for data_this in self.data:
-                res += data_this.xiaoheihe()
+            res = ''.join(data_this.xiaoheihe() for data_this in self.data)
         elif get_type == 'milky_para_rx':
             res = []
             for data_this in self.data:
@@ -260,6 +288,26 @@ class Message_templet(object):
         else:
             res = str(self)
         return res
+
+    def _join_code_segments(self, code_key):
+        parts = []
+        prefix = '[' + code_key + ':'
+        for data_this in self.data:
+            piece = data_this.OP() if code_key == 'OP' else data_this.CQ()
+            # 防止相邻两个 PARA.text 拼接边界凑出未转义的 "[CQ:" 或 "[OP:" 注入代码段
+            if (
+                parts
+                and type(data_this) is PARA.text
+                and parts[-1][1] is True
+            ):
+                tail = parts[-1][0][-3:]
+                if prefix in (tail + piece[:4]):
+                    prev_text = parts[-1][0]
+                    bracket_pos = prev_text.rfind('[')
+                    if bracket_pos >= 0:
+                        parts[-1] = (prev_text[:bracket_pos] + '&#91;' + prev_text[bracket_pos + 1:], True)
+            parts.append((piece, type(data_this) is PARA.text))
+        return ''.join(piece for piece, _ in parts)
 
     def init_data(self):
         if self.mode_rx == 'olivos_para':
@@ -407,66 +455,57 @@ class Message_templet(object):
                 if not (
                     isinstance(data_raw_this, dict)
                     and 'type' in data_raw_this
-                    and 'data' in data_raw_this
+                    and isinstance(data_raw_this.get('data'), dict)
                 ):
                     continue
                 paraType = data_raw_this.get('type')
-                paraData = data_raw_this.get('data', {})
-                if paraType == 'text':
-                    text = paraData['text']
-                    tmp_para = PARA.text(text)
-                    tmp_data.append(tmp_para)
-                elif paraType == 'mention':
-                    user_id = str(paraData['user_id'])
-                    name = paraData['name']
-                    tmp_para = PARA.at(id=user_id, name=name)
-                    tmp_data.append(tmp_para)
-                elif paraType == 'mention_all':
-                    tmp_para = PARA.at(id='all')
-                    tmp_data.append(tmp_para)
-                elif paraType == 'face':
-                    face_id = paraData['face_id']
-                    tmp_para = PARA.face(id=face_id)
-                    tmp_data.append(tmp_para)
-                elif paraType == 'reply':
-                    message_seq = paraData['message_seq']
-                    tmp_para = PARA.reply(id=message_seq)
-                    tmp_data.append(tmp_para)
-                elif paraType == 'image':
-                    resource_id = paraData['resource_id']
-                    temp_url = paraData['temp_url']
-                    tmp_para = PARA.image(file=resource_id, url=temp_url)
-                    tmp_data.append(tmp_para)
-                elif paraType == 'record':
-                    resource_id = paraData['resource_id']
-                    temp_url = paraData['temp_url']
-                    tmp_para = PARA.record(file=resource_id, url=temp_url)
-                    tmp_data.append(tmp_para)
-                elif paraType == 'video':
-                    resource_id = paraData['resource_id']
-                    temp_url = paraData['temp_url']
-                    tmp_para = PARA.video(file=resource_id, url=temp_url)
-                    tmp_data.append(tmp_para)
-                elif paraType == 'file':
-                    file_id = paraData['file_id']
-                    file_name = paraData['file_name']
-                    file_size = paraData['file_size']
-                    tmp_para = PARA.file(file=file_id, name=file_name, size=file_size)
-                    tmp_data.append(tmp_para)
-                elif paraType == 'forward':
-                    forward_id = paraData['forward_id']
-                    tmp_para = PARA.forward(id=forward_id)
-                    tmp_data.append(tmp_para)
-                elif paraType == 'light_app':
-                    app_name = paraData['app_name']
-                    json_payload = paraData['json_payload']
-                    tmp_para = PARA.json(data=json_payload, resid=app_name)
-                    tmp_data.append(tmp_para)
-                elif paraType == 'xml':
-                    service_id = paraData['service_id']
-                    xml_payload = paraData['xml_payload']
-                    tmp_para = PARA.xml(data=xml_payload, resid=service_id)
-                    tmp_data.append(tmp_para)
+                paraData = data_raw_this.get('data') or {}
+                try:
+                    if paraType == 'text' and 'text' in paraData:
+                        tmp_data.append(PARA.text(paraData.get('text', '')))
+                    elif paraType == 'mention' and 'user_id' in paraData:
+                        tmp_data.append(PARA.at(id=str(paraData.get('user_id')), name=paraData.get('name')))
+                    elif paraType == 'mention_all':
+                        tmp_data.append(PARA.at(id='all'))
+                    elif paraType == 'face' and 'face_id' in paraData:
+                        tmp_data.append(PARA.face(id=paraData.get('face_id')))
+                    elif paraType == 'reply' and 'message_seq' in paraData:
+                        tmp_data.append(PARA.reply(id=paraData.get('message_seq')))
+                    elif paraType == 'image':
+                        resource_id = paraData.get('resource_id')
+                        temp_url = paraData.get('temp_url')
+                        if resource_id is not None or temp_url is not None:
+                            tmp_data.append(PARA.image(file=resource_id, url=temp_url))
+                    elif paraType == 'record':
+                        resource_id = paraData.get('resource_id')
+                        temp_url = paraData.get('temp_url')
+                        if resource_id is not None or temp_url is not None:
+                            tmp_data.append(PARA.record(file=resource_id, url=temp_url))
+                    elif paraType == 'video':
+                        resource_id = paraData.get('resource_id')
+                        temp_url = paraData.get('temp_url')
+                        if resource_id is not None or temp_url is not None:
+                            tmp_data.append(PARA.video(file=resource_id, url=temp_url))
+                    elif paraType == 'file' and 'file_id' in paraData:
+                        tmp_data.append(PARA.file(
+                            file=paraData.get('file_id'),
+                            name=paraData.get('file_name'),
+                            size=paraData.get('file_size'),
+                        ))
+                    elif paraType == 'forward' and 'forward_id' in paraData:
+                        tmp_data.append(PARA.forward(id=paraData.get('forward_id')))
+                    elif paraType == 'light_app' and 'json_payload' in paraData:
+                        tmp_data.append(PARA.json(
+                            data=paraData.get('json_payload'),
+                            resid=paraData.get('app_name'),
+                        ))
+                    elif paraType == 'xml' and 'xml_payload' in paraData:
+                        tmp_data.append(PARA.xml(
+                            data=paraData.get('xml_payload'),
+                            resid=paraData.get('service_id'),
+                        ))
+                except Exception:
+                    continue
             self.data = tmp_data
         else:
             self.active = False
@@ -478,50 +517,41 @@ class Message_templet(object):
                 if not (
                     isinstance(data_raw_this, dict)
                     and 'type' in data_raw_this
-                    and 'data' in data_raw_this
+                    and isinstance(data_raw_this.get('data'), dict)
                 ):
                     continue
                 paraType = data_raw_this.get('type')
-                paraData = data_raw_this.get('data', {})
-                if paraType == 'text':
-                    text = paraData['text']
-                    tmp_para = PARA.text(text)
-                    tmp_data.append(tmp_para)
-                elif paraType == 'mention':
-                    user_id = str(paraData['user_id'])
-                    tmp_para = PARA.at(id=user_id)
-                    tmp_data.append(tmp_para)
-                elif paraType == 'mention_all':
-                    tmp_para = PARA.at(id='all')
-                    tmp_data.append(tmp_para)
-                elif paraType == 'face':
-                    face_id = paraData['face_id']
-                    tmp_para = PARA.face(id=face_id)
-                    tmp_data.append(tmp_para)
-                elif paraType == 'reply':
-                    message_seq = paraData['message_seq']
-                    tmp_para = PARA.reply(id=message_seq)
-                    tmp_data.append(tmp_para)
-                elif paraType == 'image':
-                    uri = paraData['uri']
-                    sub_type = paraData['sub_type']
-                    tmp_para = PARA.image(file=uri, url=uri, type=sub_type)
-                    tmp_data.append(tmp_para)
-                elif paraType == 'record':
-                    uri = paraData['uri']
-                    tmp_para = PARA.record(file=uri, url=uri)
-                    tmp_data.append(tmp_para)
-                elif paraType == 'video':
-                    uri = paraData['uri']
-                    tmp_para = PARA.video(file=uri, url=uri)
-                    tmp_data.append(tmp_para)
-                elif paraType == 'forward':
-                    pass
-                elif paraType == 'light_app':
-                    app_name = paraData['app_name']
-                    json_payload = paraData['json_payload']
-                    tmp_para = PARA.json(data=json_payload, resid=app_name)
-                    tmp_data.append(tmp_para)
+                paraData = data_raw_this.get('data') or {}
+                try:
+                    if paraType == 'text' and 'text' in paraData:
+                        tmp_data.append(PARA.text(paraData.get('text', '')))
+                    elif paraType == 'mention' and 'user_id' in paraData:
+                        tmp_data.append(PARA.at(id=str(paraData.get('user_id'))))
+                    elif paraType == 'mention_all':
+                        tmp_data.append(PARA.at(id='all'))
+                    elif paraType == 'face' and 'face_id' in paraData:
+                        tmp_data.append(PARA.face(id=paraData.get('face_id')))
+                    elif paraType == 'reply' and 'message_seq' in paraData:
+                        tmp_data.append(PARA.reply(id=paraData.get('message_seq')))
+                    elif paraType == 'image' and 'uri' in paraData:
+                        uri = paraData.get('uri')
+                        sub_type = paraData.get('sub_type')
+                        tmp_data.append(PARA.image(file=uri, url=uri, type=sub_type))
+                    elif paraType == 'record' and 'uri' in paraData:
+                        uri = paraData.get('uri')
+                        tmp_data.append(PARA.record(file=uri, url=uri))
+                    elif paraType == 'video' and 'uri' in paraData:
+                        uri = paraData.get('uri')
+                        tmp_data.append(PARA.video(file=uri, url=uri))
+                    elif paraType == 'forward':
+                        pass
+                    elif paraType == 'light_app' and 'json_payload' in paraData:
+                        tmp_data.append(PARA.json(
+                            data=paraData.get('json_payload'),
+                            resid=paraData.get('app_name'),
+                        ))
+                except Exception:
+                    continue
             self.data = tmp_data
         else:
             self.active = False
@@ -529,265 +559,204 @@ class Message_templet(object):
     def init_from_code_string(self, code_key):
         tmp_data_raw = str(self.data_raw)
         tmp_data = []
-        it_data = range(0, len(tmp_data_raw) + 1)
-        it_data_base = 0
-        tmp_data_type = 'string'
-        for it_data_this in it_data:
-            if tmp_data_type == 'string' and self.match_str(tmp_data_raw[it_data_this:], '[' + code_key + ':'):
-                tmp_para_this = None
-                if it_data_this > it_data_base:
-                    tmp_data_raw_this = tmp_data_raw[it_data_base:it_data_this]
-                    tmp_para_this = PARA.text(tmp_data_raw_this)
-                    tmp_data.append(tmp_para_this)
-                it_data_base = it_data_this
-                tmp_data_type = 'code'
-            elif tmp_data_type == 'code' and self.match_str(tmp_data_raw[it_data_this:], ']'):
-                tmp_para_this = None
-                if it_data_this > it_data_base:
-                    tmp_data_raw_this_bak = tmp_data_raw[it_data_base:it_data_this + 1]
-                    tmp_data_raw_this = tmp_data_raw_this_bak
-                    tmp_data_raw_this = tmp_data_raw_this[len('[' + code_key + ':'):]
-                    tmp_data_raw_this = tmp_data_raw_this[:-len(']')]
-                    tmp_data_raw_this_list = tmp_data_raw_this.split(',')
-                    tmp_data_type_key = tmp_data_raw_this_list[0]
-                    tmp_code_data_list = tmp_data_raw_this_list[1:]
-                    tmp_code_data_dict = {}
-                    for tmp_code_data_list_this in tmp_code_data_list:
-                        tmp_code_data_list_this_list = tmp_code_data_list_this.split('=')
-                        tmp_code_data_list_this_key = tmp_code_data_list_this_list[0]
-                        tmp_code_data_list_this_val = ''
-                        flag_tmp_code_data_list_this_val_begin = True
-                        for tmp_code_data_list_this_val_this in tmp_code_data_list_this_list[1:]:
-                            if not flag_tmp_code_data_list_this_val_begin:
-                                tmp_code_data_list_this_val += '='
-                            else:
-                                flag_tmp_code_data_list_this_val_begin = False
-                            tmp_code_data_list_this_val += tmp_code_data_list_this_val_this
-                        tmp_code_data_dict[tmp_code_data_list_this_key] = tmp_code_data_list_this_val
-                    if tmp_data_type_key == 'face':
-                        tmp_para_this = PARA.face(
-                            id=str(self.get_from_dict(tmp_code_data_dict, ['id']))
-                        )
-                    elif tmp_data_type_key == 'mface':
-                        tmp_para_this = PARA.mface(
-                            emoji_package_id=self.get_from_dict(
-                                tmp_code_data_dict, ['emoji_package_id'], None
-                            ),
-                            emoji_id=self.get_from_dict(
-                                tmp_code_data_dict, ['emoji_id'], None
-                            ),
-                            key=self.get_from_dict(tmp_code_data_dict, ['key'], None),
-                            summary=self.get_from_dict(
-                                tmp_code_data_dict, ['summary'], None
-                            ),
-                            url=self.get_from_dict(tmp_code_data_dict, ['url'], None),
-                            face_type=self.get_from_dict(
-                                tmp_code_data_dict, ['face_type'], None
-                            ),
-                            face_id=self.get_from_dict(
-                                tmp_code_data_dict, ['face_id'], None
-                            ),
-                            ext=self.get_from_dict(tmp_code_data_dict, ['ext'], None)
-                        )
-                    elif tmp_data_type_key == 'at':
-                        if code_key == 'CQ':
-                            tmp_code_data_dict['id'] = str(self.get_from_dict(tmp_code_data_dict, ['qq'], -1))
-                        tmp_para_this = PARA.at(
-                            id=str(self.get_from_dict(tmp_code_data_dict, ['id'], -1)),
-                            name=self.get_from_dict(tmp_code_data_dict, ['name'], None)
-                        )
-                    elif tmp_data_type_key == 'reply':
-                        tmp_para_this = PARA.reply(
-                            id=str(self.get_from_dict(tmp_code_data_dict, ['id'], 0))
-                        )
-                    elif tmp_data_type_key == 'image':
-                        tmp_para_this = PARA.image(
-                            file=str(self.get_from_dict(tmp_code_data_dict, ['file'])),
-                            type=self.get_from_dict(tmp_code_data_dict, ['type'], None),
-                            url=self.get_from_dict(tmp_code_data_dict, ['url'], None),
-                            width=self.get_from_dict(tmp_code_data_dict, ['width'], None),
-                            height=self.get_from_dict(tmp_code_data_dict, ['height'], None)
-                        )
-                    elif tmp_data_type_key == 'record':
-                        tmp_para_this = PARA.record(
-                            file=str(self.get_from_dict(tmp_code_data_dict, ['file'])),
-                            url=str(self.get_from_dict(tmp_code_data_dict, ['url'], None))
-                        )
-                    elif tmp_data_type_key == 'video':
-                        tmp_para_this = PARA.video(
-                            file=str(self.get_from_dict(tmp_code_data_dict, ['file'])),
-                            url=str(self.get_from_dict(tmp_code_data_dict, ['url'], None))
-                        )
-                    elif tmp_data_type_key == 'file':
-                        tmp_para_this = PARA.file(
-                            file=str(self.get_from_dict(tmp_code_data_dict, ['file'])),
-                            path=self.get_from_dict(tmp_code_data_dict, ['path'], None),
-                            url=str(self.get_from_dict(tmp_code_data_dict, ['url'], None)),
-                            name=self.get_from_dict(tmp_code_data_dict, ['name'], None),
-                            size=self.get_from_dict(tmp_code_data_dict, ['size'], None)
-                        )
-                    elif tmp_data_type_key == 'rps':
-                        tmp_para_this = PARA.rps()
-                    elif tmp_data_type_key == 'dice':
-                        tmp_para_this = PARA.dice()
-                    elif tmp_data_type_key == 'shake':
-                        tmp_para_this = PARA.shake()
-                    elif tmp_data_type_key == 'poke':
-                        tmp_para_this = PARA.poke(
-                            id=str(self.get_from_dict(tmp_code_data_dict, ['id'], -1))
-                        )
-                    elif tmp_data_type_key == 'anonymous':
-                        tmp_para_this = PARA.anonymous()
-                    elif tmp_data_type_key == 'share':
-                        tmp_para_this = PARA.share(
-                            url=str(self.get_from_dict(tmp_code_data_dict, ['url'], '')),
-                            title=str(self.get_from_dict(tmp_code_data_dict, ['title'], '')),
-                            content=str(self.get_from_dict(tmp_code_data_dict, ['content'], '')),
-                            image=str(self.get_from_dict(tmp_code_data_dict, ['image'], ''))
-                        )
-                    elif tmp_data_type_key == 'location':
-                        tmp_para_this = PARA.location(
-                            lat=str(self.get_from_dict(tmp_code_data_dict, ['lat'], '')),
-                            lon=str(self.get_from_dict(tmp_code_data_dict, ['lon'], '')),
-                            title=str(self.get_from_dict(tmp_code_data_dict, ['title'], '')),
-                            content=str(self.get_from_dict(tmp_code_data_dict, ['content'], ''))
-                        )
-                    elif tmp_data_type_key == 'music':
-                        tmp_para_this = PARA.music(
-                            type=self.get_from_dict(tmp_code_data_dict, ['type'], ''),
-                            id=self.get_from_dict(tmp_code_data_dict, ['id'], None),
-                            url=self.get_from_dict(tmp_code_data_dict, ['url'], None),
-                            audio=self.get_from_dict(tmp_code_data_dict, ['audio'], None),
-                            title=self.get_from_dict(tmp_code_data_dict, ['title'], None),
-                            content=self.get_from_dict(tmp_code_data_dict, ['content'], None),
-                            image=self.get_from_dict(tmp_code_data_dict, ['image'], None)
-                        )
-                    elif tmp_data_type_key == 'forward':
-                        tmp_para_this = PARA.forward(
-                            id=str(self.get_from_dict(tmp_code_data_dict, ['id'], 'NULLHASH'))
-                        )
-                    elif tmp_data_type_key == 'xml':
-                        tmp_para_this = PARA.xml(
-                            data=str(self.get_from_dict(tmp_code_data_dict, ['data'], ''))
-                        )
-                    elif tmp_data_type_key == 'json':
-                        tmp_para_this = PARA.json(
-                            data=str(self.get_from_dict(tmp_code_data_dict, ['data'], ''))
-                        )
-                    else:
-                        tmp_para_this = PARA.text(tmp_data_raw_this_bak)
-                    tmp_data.append(tmp_para_this)
-                it_data_base = it_data_this + 1
-                tmp_data_type = 'string'
-            elif it_data_this >= len(tmp_data_raw):
-                tmp_para_this = None
-                if it_data_this > it_data_base:
-                    tmp_data_raw_this = tmp_data_raw[it_data_base:it_data_this + 1]
-                    tmp_para_this = PARA.text(tmp_data_raw_this)
-                    tmp_data.append(tmp_para_this)
-                it_data_base = it_data_this
+        prefix = '[' + code_key + ':'
+        prefix_len = len(prefix)
+        pos = 0
+        raw_len = len(tmp_data_raw)
+        while pos < raw_len:
+            start = tmp_data_raw.find(prefix, pos)
+            if start == -1:
+                tmp_data.append(PARA.text(unescape_code_text(tmp_data_raw[pos:])))
+                break
+            if start > pos:
+                tmp_data.append(PARA.text(unescape_code_text(tmp_data_raw[pos:start])))
+            end = tmp_data_raw.find(']', start + prefix_len)
+            if end == -1:
+                tmp_data.append(PARA.text(unescape_code_text(tmp_data_raw[start:])))
+                break
+            tmp_data_raw_this_bak = tmp_data_raw[start:end + 1]
+            inner = tmp_data_raw[start + prefix_len:end]
+            parts = inner.split(',')
+            tmp_data_type_key = parts[0]
+            tmp_code_data_dict = {}
+            for item in parts[1:]:
+                if '=' in item:
+                    k, v = item.split('=', 1)
+                    tmp_code_data_dict[k] = unescape_code_param(v)
+                else:
+                    tmp_code_data_dict[item] = ''
+            if tmp_data_type_key == 'face':
+                tmp_para_this = PARA.face(
+                    id=str(self.get_from_dict(tmp_code_data_dict, ['id']))
+                )
+            elif tmp_data_type_key == 'mface':
+                tmp_para_this = PARA.mface(
+                    emoji_package_id=self.get_from_dict(
+                        tmp_code_data_dict, ['emoji_package_id'], None
+                    ),
+                    emoji_id=self.get_from_dict(
+                        tmp_code_data_dict, ['emoji_id'], None
+                    ),
+                    key=self.get_from_dict(tmp_code_data_dict, ['key'], None),
+                    summary=self.get_from_dict(
+                        tmp_code_data_dict, ['summary'], None
+                    ),
+                    url=self.get_from_dict(tmp_code_data_dict, ['url'], None),
+                    face_type=self.get_from_dict(
+                        tmp_code_data_dict, ['face_type'], None
+                    ),
+                    face_id=self.get_from_dict(
+                        tmp_code_data_dict, ['face_id'], None
+                    ),
+                    ext=self.get_from_dict(tmp_code_data_dict, ['ext'], None)
+                )
+            elif tmp_data_type_key == 'at':
+                if code_key == 'CQ':
+                    tmp_code_data_dict['id'] = str(self.get_from_dict(tmp_code_data_dict, ['qq'], -1))
+                tmp_para_this = PARA.at(
+                    id=str(self.get_from_dict(tmp_code_data_dict, ['id'], -1)),
+                    name=self.get_from_dict(tmp_code_data_dict, ['name'], None)
+                )
+            elif tmp_data_type_key == 'reply':
+                tmp_para_this = PARA.reply(
+                    id=str(self.get_from_dict(tmp_code_data_dict, ['id'], 0))
+                )
+            elif tmp_data_type_key == 'image':
+                tmp_para_this = PARA.image(
+                    file=str(self.get_from_dict(tmp_code_data_dict, ['file'])),
+                    type=self.get_from_dict(tmp_code_data_dict, ['type'], None),
+                    url=self.get_from_dict(tmp_code_data_dict, ['url'], None),
+                    width=self.get_from_dict(tmp_code_data_dict, ['width'], None),
+                    height=self.get_from_dict(tmp_code_data_dict, ['height'], None)
+                )
+            elif tmp_data_type_key == 'record':
+                tmp_para_this = PARA.record(
+                    file=str(self.get_from_dict(tmp_code_data_dict, ['file'])),
+                    url=str(self.get_from_dict(tmp_code_data_dict, ['url'], None))
+                )
+            elif tmp_data_type_key == 'video':
+                tmp_para_this = PARA.video(
+                    file=str(self.get_from_dict(tmp_code_data_dict, ['file'])),
+                    url=str(self.get_from_dict(tmp_code_data_dict, ['url'], None))
+                )
+            elif tmp_data_type_key == 'file':
+                tmp_para_this = PARA.file(
+                    file=str(self.get_from_dict(tmp_code_data_dict, ['file'])),
+                    path=self.get_from_dict(tmp_code_data_dict, ['path'], None),
+                    url=str(self.get_from_dict(tmp_code_data_dict, ['url'], None)),
+                    name=self.get_from_dict(tmp_code_data_dict, ['name'], None),
+                    size=self.get_from_dict(tmp_code_data_dict, ['size'], None)
+                )
+            elif tmp_data_type_key == 'rps':
+                tmp_para_this = PARA.rps()
+            elif tmp_data_type_key == 'dice':
+                tmp_para_this = PARA.dice()
+            elif tmp_data_type_key == 'shake':
+                tmp_para_this = PARA.shake()
+            elif tmp_data_type_key == 'poke':
+                tmp_para_this = PARA.poke(
+                    id=str(self.get_from_dict(tmp_code_data_dict, ['id'], -1))
+                )
+            elif tmp_data_type_key == 'anonymous':
+                tmp_para_this = PARA.anonymous()
+            elif tmp_data_type_key == 'share':
+                tmp_para_this = PARA.share(
+                    url=str(self.get_from_dict(tmp_code_data_dict, ['url'], '')),
+                    title=str(self.get_from_dict(tmp_code_data_dict, ['title'], '')),
+                    content=str(self.get_from_dict(tmp_code_data_dict, ['content'], '')),
+                    image=str(self.get_from_dict(tmp_code_data_dict, ['image'], ''))
+                )
+            elif tmp_data_type_key == 'location':
+                tmp_para_this = PARA.location(
+                    lat=str(self.get_from_dict(tmp_code_data_dict, ['lat'], '')),
+                    lon=str(self.get_from_dict(tmp_code_data_dict, ['lon'], '')),
+                    title=str(self.get_from_dict(tmp_code_data_dict, ['title'], '')),
+                    content=str(self.get_from_dict(tmp_code_data_dict, ['content'], ''))
+                )
+            elif tmp_data_type_key == 'music':
+                tmp_para_this = PARA.music(
+                    type=self.get_from_dict(tmp_code_data_dict, ['type'], ''),
+                    id=self.get_from_dict(tmp_code_data_dict, ['id'], None),
+                    url=self.get_from_dict(tmp_code_data_dict, ['url'], None),
+                    audio=self.get_from_dict(tmp_code_data_dict, ['audio'], None),
+                    title=self.get_from_dict(tmp_code_data_dict, ['title'], None),
+                    content=self.get_from_dict(tmp_code_data_dict, ['content'], None),
+                    image=self.get_from_dict(tmp_code_data_dict, ['image'], None)
+                )
+            elif tmp_data_type_key == 'forward':
+                tmp_para_this = PARA.forward(
+                    id=str(self.get_from_dict(tmp_code_data_dict, ['id'], 'NULLHASH'))
+                )
+            elif tmp_data_type_key == 'xml':
+                tmp_para_this = PARA.xml(
+                    data=str(self.get_from_dict(tmp_code_data_dict, ['data'], ''))
+                )
+            elif tmp_data_type_key == 'json':
+                tmp_para_this = PARA.json(
+                    data=str(self.get_from_dict(tmp_code_data_dict, ['data'], ''))
+                )
+            else:
+                tmp_para_this = PARA.text(unescape_code_text(tmp_data_raw_this_bak))
+            tmp_data.append(tmp_para_this)
+            pos = end + 1
         self.data = tmp_data
 
     def init_from_fanbook_code_string(self):
         tmp_data_raw = str(self.data_raw)
         tmp_data = []
-        it_data = range(0, len(tmp_data_raw) + 1)
-        it_data_base = 0
-        tmp_data_type = 'string'
-        for it_data_this in it_data:
-            if tmp_data_type == 'string' and self.match_str(tmp_data_raw[it_data_this:], '${'):
-                tmp_para_this = None
-                if it_data_this > it_data_base:
-                    tmp_data_raw_this = tmp_data_raw[it_data_base:it_data_this]
-                    tmp_para_this = PARA.text(tmp_data_raw_this)
-                    tmp_data.append(tmp_para_this)
-                it_data_base = it_data_this
-                tmp_data_type = 'code'
-            elif tmp_data_type == 'code' and self.match_str(tmp_data_raw[it_data_this:], '}'):
-                tmp_para_this = None
-                if it_data_this > it_data_base:
-                    tmp_data_raw_this_bak = tmp_data_raw[it_data_base:it_data_this + 1]
-                    tmp_data_raw_this = tmp_data_raw_this_bak
-                    tmp_data_raw_this = tmp_data_raw_this[len('${'):]
-                    tmp_data_raw_this = tmp_data_raw_this[:-len('}')]
-                    tmp_data_raw_this_list = tmp_data_raw_this.split('!')
-                    tmp_data_raw_this_list_2 = tmp_data_raw_this.split('&')
-                    tmp_data_type_key = tmp_data_raw_this_list[0]
-                    tmp_data_type_key_2 = tmp_data_raw_this_list_2[0]
-                    tmp_code_data_list = tmp_data_raw_this_list[1:]
-                    tmp_code_data_list_2 = tmp_data_raw_this_list_2[1:]
-                    if tmp_data_type_key == '@' and len(tmp_code_data_list) > 0:
-                        tmp_para_this = PARA.at(
-                            id=str(tmp_code_data_list[0])
-                        )
-                    elif tmp_data_type_key_2 == '@' and len(tmp_code_data_list_2) > 0:
-                        tmp_para_this = PARA.at(
-                            id='all'
-                        )
-                    else:
-                        tmp_para_this = PARA.text(tmp_data_raw_this_bak)
-                    tmp_data.append(tmp_para_this)
-                it_data_base = it_data_this + 1
-                tmp_data_type = 'string'
-            elif it_data_this >= len(tmp_data_raw):
-                tmp_para_this = None
-                if it_data_this > it_data_base:
-                    tmp_data_raw_this = tmp_data_raw[it_data_base:it_data_this + 1]
-                    tmp_para_this = PARA.text(tmp_data_raw_this)
-                    tmp_data.append(tmp_para_this)
-                it_data_base = it_data_this
+        pos = 0
+        raw_len = len(tmp_data_raw)
+        while pos < raw_len:
+            start = tmp_data_raw.find('${', pos)
+            if start == -1:
+                tmp_data.append(PARA.text(tmp_data_raw[pos:]))
+                break
+            if start > pos:
+                tmp_data.append(PARA.text(tmp_data_raw[pos:start]))
+            end = tmp_data_raw.find('}', start + 2)
+            if end == -1:
+                tmp_data.append(PARA.text(tmp_data_raw[start:]))
+                break
+            token = tmp_data_raw[start:end + 1]
+            inner = tmp_data_raw[start + 2:end]
+            parts_bang = inner.split('!')
+            parts_amp = inner.split('&')
+            if parts_bang[0] == '@' and len(parts_bang) > 1:
+                tmp_data.append(PARA.at(id=str(parts_bang[1])))
+            elif parts_amp[0] == '@' and len(parts_amp) > 1:
+                tmp_data.append(PARA.at(id='all'))
+            else:
+                tmp_data.append(PARA.text(token))
+            pos = end + 1
         self.data = tmp_data
 
     def init_from_angle_code_string(self):
         tmp_data_raw = str(self.data_raw)
         tmp_data = []
-        it_data = range(0, len(tmp_data_raw) + 1)
-        it_data_base = 0
-        tmp_data_type = 'string'
-        for it_data_this in it_data:
-            if tmp_data_type == 'string' and self.match_str(tmp_data_raw[it_data_this:], '<'):
-                tmp_para_this = None
-                if it_data_this > it_data_base:
-                    tmp_data_raw_this = tmp_data_raw[it_data_base:it_data_this]
-                    tmp_para_this = PARA.text(tmp_data_raw_this)
-                    tmp_data.append(tmp_para_this)
-                it_data_base = it_data_this
-                tmp_data_type = 'code'
-            elif tmp_data_type == 'code' and self.match_str(tmp_data_raw[it_data_this:], '>'):
-                tmp_para_this = None
-                if it_data_this > it_data_base:
-                    tmp_data_raw_this_bak = tmp_data_raw[it_data_base:it_data_this + len('>')]
-                    tmp_data_raw_this = tmp_data_raw_this_bak
-                    tmp_data_raw_this = tmp_data_raw_this[len('<'):]
-                    tmp_data_raw_this = tmp_data_raw_this[:-len('>')]
-                    tmp_data_raw_this_list = tmp_data_raw_this.split('!')
-                    tmp_data_raw_this_list_2 = tmp_data_raw_this.split('&')
-                    tmp_data_type_key = tmp_data_raw_this_list[0]
-                    tmp_data_type_key_2 = tmp_data_raw_this_list_2[0]
-                    tmp_code_data_list = tmp_data_raw_this_list[1:]
-                    tmp_code_data_list_2 = tmp_data_raw_this_list_2[1:]
-                    if tmp_data_type_key == '@' and len(tmp_code_data_list) > 0:
-                        tmp_para_this = PARA.at(
-                            id=str(tmp_code_data_list[0])
-                        )
-                    elif tmp_data_type_key_2 == '@' and len(tmp_code_data_list_2) > 0:
-                        tmp_para_this = PARA.at(
-                            id='all'
-                        )
-                    else:
-                        tmp_para_this = PARA.at(
-                            id='all'
-                        )
-                    tmp_data.append(tmp_para_this)
-                it_data_base = it_data_this + 1
-                tmp_data_type = 'string'
-            elif it_data_this >= len(tmp_data_raw):
-                tmp_para_this = None
-                if it_data_this > it_data_base:
-                    tmp_data_raw_this = tmp_data_raw[it_data_base:it_data_this + 1]
-                    tmp_para_this = PARA.text(tmp_data_raw_this)
-                    tmp_data.append(tmp_para_this)
-                it_data_base = it_data_this
+        pos = 0
+        raw_len = len(tmp_data_raw)
+        while pos < raw_len:
+            start = tmp_data_raw.find('<', pos)
+            if start == -1:
+                tmp_data.append(PARA.text(tmp_data_raw[pos:]))
+                break
+            if start > pos:
+                tmp_data.append(PARA.text(tmp_data_raw[pos:start]))
+            end = tmp_data_raw.find('>', start + 1)
+            if end == -1:
+                tmp_data.append(PARA.text(tmp_data_raw[start:]))
+                break
+            token = tmp_data_raw[start:end + 1]
+            inner = tmp_data_raw[start + 1:end]
+            parts_bang = inner.split('!')
+            parts_amp = inner.split('&')
+            if parts_bang[0] == '@' and len(parts_bang) > 1:
+                tmp_data.append(PARA.at(id=str(parts_bang[1])))
+            elif parts_amp[0] == '@' and len(parts_amp) > 1:
+                tmp_data.append(PARA.at(id='all'))
+            else:
+                tmp_data.append(PARA.text(token))
+            pos = end + 1
         self.data = tmp_data
 
     def init_from_qq_guild_code_string(self):
@@ -836,24 +805,42 @@ class Message_templet(object):
 
     def init_from_kaiheila_code_string(self):
         tmp_data_raw = str(self.data_raw)
-        tmp_data_raw = re.sub(r'\(met\)(\d+)\(met\)', r'[OP:at,id=\1]', tmp_data_raw)
-        tmp_data_raw = re.sub(r'\\(.)', r'\1', tmp_data_raw)
-        self.data_raw = tmp_data_raw
-        self.init_from_code_string('OP')
+        tmp_data = []
+        last = 0
+        for match in _KAIHEILA_MET_RE.finditer(tmp_data_raw):
+            if match.start() > last:
+                tmp_data.append(PARA.text(_KAIHEILA_ESC_RE.sub(r'\1', tmp_data_raw[last:match.start()])))
+            tmp_data.append(PARA.at(id=str(match.group(1))))
+            last = match.end()
+        if last < len(tmp_data_raw):
+            tmp_data.append(PARA.text(_KAIHEILA_ESC_RE.sub(r'\1', tmp_data_raw[last:])))
+        self.data = tmp_data
 
     def init_from_discord_code_string(self):
         tmp_data_raw = str(self.data_raw)
-        tmp_data_raw = re.sub(r'<@(\d+)>', r'[OP:at,id=\1]', tmp_data_raw)
-        # tmp_data_raw = re.sub(r'\\(.)', r'\1', tmp_data_raw)
-        self.data_raw = tmp_data_raw
-        self.init_from_code_string('OP')
+        tmp_data = []
+        last = 0
+        for match in _DISCORD_AT_RE.finditer(tmp_data_raw):
+            if match.start() > last:
+                tmp_data.append(PARA.text(tmp_data_raw[last:match.start()]))
+            tmp_data.append(PARA.at(id=str(match.group(1))))
+            last = match.end()
+        if last < len(tmp_data_raw):
+            tmp_data.append(PARA.text(tmp_data_raw[last:]))
+        self.data = tmp_data
 
     def init_from_xiaoheihe_string(self):
         tmp_data_raw = str(self.data_raw)
-        # 将小黑盒的 @{id:xxxxx} 格式转换为 [OP:at,id=xxxxx]
-        tmp_data_raw = re.sub(r'@\{id:(\d+)\}', r'[OP:at,id=\1]', tmp_data_raw)
-        self.data_raw = tmp_data_raw
-        self.init_from_code_string('OP')
+        tmp_data = []
+        last = 0
+        for match in _XIAOHEIHE_AT_RE.finditer(tmp_data_raw):
+            if match.start() > last:
+                tmp_data.append(PARA.text(tmp_data_raw[last:match.start()]))
+            tmp_data.append(PARA.at(id=str(match.group(1))))
+            last = match.end()
+        if last < len(tmp_data_raw):
+            tmp_data.append(PARA.text(tmp_data_raw[last:]))
+        self.data = tmp_data
 
 
 class PARA_templet(object):
@@ -888,7 +875,7 @@ class PARA_templet(object):
                 paraData['url'] = self.data['url']
                 paraData['flush'] = True if self.data['type'] == 'flush' else False
             elif type(self) is PARA.record:
-                paraType = 'record'
+                paraType = 'voice'
                 paraData['file_id'] = self.data['file']
             elif type(self) is PARA.video:
                 paraType = 'video'
@@ -1048,75 +1035,47 @@ class PARA_templet(object):
         return res
 
     def kaiheila(self):
-        code_tmp = '${'
         if type(self) is PARA.at:
-            if self.data is not None:
-                for key_this in self.data:
-                    if self.data[key_this] is not None:
-                        code_tmp += '@'
-                        code_tmp += '#' + str(self.data[key_this])
+            if isinstance(self.data, dict) and self.data.get('id') is not None:
+                return '${@#%s}' % str(self.data['id'])
+            return ''
         elif type(self) is PARA.text:
-            if self.data is not None:
-                if type(self.data['text']) is str:
-                    return self.data['text']
-                else:
-                    return str(self.data['text'])
-            else:
-                return ''
-        code_tmp += '}'
-        return code_tmp
+            if isinstance(self.data, dict) and self.data.get('text') is not None:
+                return str(self.data['text'])
+            return ''
+        return ''
 
     def fanbook(self):
-        code_tmp = '${'
         if type(self) is PARA.at:
-            if self.data is not None:
-                for key_this in self.data:
-                    if self.data[key_this] is not None:
-                        code_tmp += '@'
-                        code_tmp += '!' + str(self.data[key_this])
+            if isinstance(self.data, dict) and self.data.get('id') is not None:
+                return '${@!%s}' % str(self.data['id'])
+            return ''
         elif type(self) is PARA.text:
-            if self.data is not None:
-                if type(self.data['text']) is str:
-                    return self.data['text']
-                else:
-                    return str(self.data['text'])
-            else:
-                return ''
-        code_tmp += '}'
-        return code_tmp
+            if isinstance(self.data, dict) and self.data.get('text') is not None:
+                return str(self.data['text'])
+            return ''
+        return ''
 
     def dodo(self):
-        code_tmp = '<'
         if type(self) is PARA.at:
-            if self.data is not None:
-                for key_this in self.data:
-                    if self.data[key_this] is not None:
-                        code_tmp += '@'
-                        code_tmp += '!' + str(self.data[key_this])
+            if isinstance(self.data, dict) and self.data.get('id') is not None:
+                return '<@!%s>' % str(self.data['id'])
+            return ''
         elif type(self) is PARA.text:
-            if self.data is not None:
-                if type(self.data['text']) is str:
-                    return self.data['text']
-                else:
-                    return str(self.data['text'])
-            else:
-                return ''
-        code_tmp += '>'
-        return code_tmp
+            if isinstance(self.data, dict) and self.data.get('text') is not None:
+                return str(self.data['text'])
+            return ''
+        return ''
 
     def xiaoheihe(self):
         if type(self) is PARA.at:
-            if self.data is not None and 'id' in self.data and self.data['id'] is not None:
+            if isinstance(self.data, dict) and self.data.get('id') is not None:
                 return f"@{{id:{self.data['id']}}}"
             return ''
         elif type(self) is PARA.text:
-            if self.data is not None:
-                if type(self.data['text']) is str:
-                    return self.data['text']
-                else:
-                    return str(self.data['text'])
-            else:
-                return ''
+            if isinstance(self.data, dict) and self.data.get('text') is not None:
+                return str(self.data['text'])
+            return ''
         return ''
 
     def get_string_by_key(self, code_key):
@@ -1124,7 +1083,7 @@ class PARA_templet(object):
         if self.data is not None:
             for key_this in self.data:
                 if self.data[key_this] is not None:
-                    code_tmp += ',' + key_this + '=' + str(self.data[key_this])
+                    code_tmp += ',' + key_this + '=' + escape_code_param(self.data[key_this])
         code_tmp += ']'
         return code_tmp
 
@@ -1136,7 +1095,9 @@ class PARA_templet(object):
 
     def copy(self):
         tmp_data = self.data.copy() if self.data is not None else None
-        copy_tmp = PARA_templet(self.type, tmp_data)
+        copy_tmp = self.__class__.__new__(self.__class__)
+        copy_tmp.type = self.type
+        copy_tmp.data = tmp_data
         return copy_tmp
 
     def cut(self):
@@ -1164,10 +1125,10 @@ class PARA(object):
 
         def get_string_by_key(self, code_key):
             if self.data is not None:
-                if type(self.data['text']) is str:
-                    return self.data['text']
-                else:
-                    return str(self.data['text'])
+                raw_text = self.data['text'] if type(self.data['text']) is str else str(self.data['text'])
+                if code_key in ('CQ', 'OP'):
+                    return escape_code_text(raw_text, code_key)
+                return raw_text
             else:
                 return ''
 
@@ -1250,13 +1211,13 @@ class PARA(object):
                         if code_key == 'CQ' and key_this == 'file':
                             code_tmp += ',' + key_this + '='
                             if self.data['url'] is not None:
-                                code_tmp += str(self.data['url'])
+                                code_tmp += escape_code_param(self.data['url'])
                             else:
-                                code_tmp += str(self.data[key_this])
+                                code_tmp += escape_code_param(self.data[key_this])
                         elif code_key == 'CQ' and key_this == 'url':
                             pass
                         else:
-                            code_tmp += ',' + key_this + '=' + str(self.data[key_this])
+                            code_tmp += ',' + key_this + '=' + escape_code_param(self.data[key_this])
             code_tmp += ']'
             return code_tmp
 
@@ -1312,11 +1273,11 @@ class PARA(object):
                 for key_this in self.data:
                     if self.data[key_this] is not None:
                         if code_key == 'CQ' and key_this == 'id':
-                            code_tmp += ',qq=' + str(self.data[key_this])
+                            code_tmp += ',qq=' + escape_code_param(self.data[key_this])
                         elif code_key == 'CQ' and key_this == 'name':
-                            code_tmp += ',name=' + str(self.data[key_this])
+                            code_tmp += ',name=' + escape_code_param(self.data[key_this])
                         else:
-                            code_tmp += ',' + key_this + '=' + str(self.data[key_this])
+                            code_tmp += ',' + key_this + '=' + escape_code_param(self.data[key_this])
             code_tmp += ']'
             return code_tmp
 

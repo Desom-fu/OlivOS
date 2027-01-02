@@ -17,6 +17,7 @@ _  / / /_  /  __  / __ | / /_  / / /____ \
 import json
 import os
 import socket
+import tempfile
 from contextlib import closing
 import platform
 import random
@@ -181,8 +182,41 @@ class Account(object):
                     )
                 except Exception:
                     pass
-        with open(path, 'w', encoding='utf-8') as account_conf_f:
-            account_conf_f.write(json.dumps(tmp_total_account_data, indent=4))
+        payload = json.dumps(tmp_total_account_data, indent=4)
+        parent_dir = os.path.dirname(os.path.abspath(path))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        tmp_path = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix='.account-', suffix='.tmp', dir=parent_dir)
+            if os.name != 'nt':
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+            with os.fdopen(fd, 'w', encoding='utf-8') as account_conf_f:
+                account_conf_f.write(payload)
+                account_conf_f.flush()
+                os.fsync(account_conf_f.fileno())
+            if os.name == 'nt':
+                try:
+                    import olivos_booter
+                    olivos_booter._windows_security(tmp_path, tighten=True)
+                except Exception:
+                    pass
+            os.replace(tmp_path, path)
+            tmp_path = None
+            if os.name != 'nt':
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+        finally:
+            if tmp_path is not None and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def getEnabledAccountData(Account_data):
         if type(Account_data) is not dict:

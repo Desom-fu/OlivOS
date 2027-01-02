@@ -25,6 +25,9 @@ r"""
     limitations under the License.
 """
 
+import base64
+from collections import OrderedDict
+import json
 import sqlite3
 import threading
 import os
@@ -39,7 +42,76 @@ from OlivOS.core.L10N import L10NAPI
 DATABASE_SVN = 1
 # 首次建表与版本迁移在慢磁盘（CI、机械盘、杀毒扫描）上可能远超单次操作预算
 DATABASE_INIT_TIMEOUT = 30
+DATABASE_CACHE_MAX_SIZE = 4096
+DATABASE_JSON_PREFIX = b'OLIVOS_JSON:'
 DATABASE_PATH = os.path.join(".", "plugin", "conf", "UserConfAll.db")
+
+
+def _allow_legacy_pickle():
+    return os.environ.get("OLIVOS_ALLOW_LEGACY_PICKLE") == "1"
+
+
+def _encode_structured_value(obj):
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, list):
+        return [_encode_structured_value(item) for item in obj]
+    if isinstance(obj, tuple):
+        return {"__olivos_type__": "tuple", "items": [_encode_structured_value(item) for item in obj]}
+    if isinstance(obj, set):
+        return {"__olivos_type__": "set", "items": [_encode_structured_value(item) for item in obj]}
+    if isinstance(obj, bytes):
+        return {"__olivos_type__": "bytes", "b64": base64.b64encode(obj).decode("ascii")}
+    if isinstance(obj, dict):
+        if all(isinstance(k, str) and k != "__olivos_type__" for k in obj):
+            return {k: _encode_structured_value(v) for k, v in obj.items()}
+        return {
+            "__olivos_type__": "dict",
+            "items": [[_encode_structured_value(k), _encode_structured_value(v)] for k, v in obj.items()],
+        }
+    raise TypeError("Unsupported non-JSON-serializable value type for UserConfDB: %s" % type(obj).__name__)
+
+
+def _decode_structured_value(obj):
+    if isinstance(obj, list):
+        return [_decode_structured_value(item) for item in obj]
+    if isinstance(obj, dict):
+        tag = obj.get("__olivos_type__")
+        if tag == "tuple":
+            return tuple(_decode_structured_value(item) for item in obj["items"])
+        if tag == "set":
+            return set(_decode_structured_value(item) for item in obj["items"])
+        if tag == "bytes":
+            return base64.b64decode(obj["b64"].encode("ascii"))
+        if tag == "dict":
+            return {_decode_structured_value(k): _decode_structured_value(v) for k, v in obj["items"]}
+        return {k: _decode_structured_value(v) for k, v in obj.items()}
+    return obj
+
+
+def _serialize_structured(value):
+    return DATABASE_JSON_PREFIX + json.dumps(
+        _encode_structured_value(value), ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+
+
+def _deserialize_structured(raw):
+    if isinstance(raw, memoryview):
+        raw = raw.tobytes()
+    if isinstance(raw, bytes) and raw.startswith(DATABASE_JSON_PREFIX):
+        return _decode_structured_value(json.loads(raw[len(DATABASE_JSON_PREFIX):].decode("utf-8")))
+    if isinstance(raw, str):
+        return _decode_structured_value(json.loads(raw))
+    if isinstance(raw, bytes):
+        if not _allow_legacy_pickle():
+            raise RuntimeError(
+                "Legacy pickle blob in UserConfDB is disabled by default; "
+                "set OLIVOS_ALLOW_LEGACY_PICKLE=1 to enable read-only migration."
+            )
+        return pickle.loads(raw)
+    return raw
+
+
 DATABASE_SQL = {
     # CREATE
     # 每个插件预先在总表中
@@ -64,7 +136,7 @@ FOR EACH ROW
 BEGIN
     UPDATE OR IGNORE table_master
     SET time_last_update = CURRENT_TIMESTAMP
-    WHERE hash_namespace = "{namespace_hash}";
+    WHERE hash_namespace = '{namespace_hash}';
 END;
 """,
 
@@ -113,7 +185,7 @@ def get_group_hash(platform: "str", group_id: "str|int", host_id: "str|int|None"
 
 
 def get_hash(*data):
-    if len(data) == 0 or data[0] == "--NONEED--":
+    if len(data) == 0:
         return "--NONEED--"
     sha1 = hashlib.sha1()
     sha1.update("-".join(map(str, data)).encode("utf-8"))
@@ -145,11 +217,22 @@ class DataBaseAPI:
             self.cur.close()
             self.conn.commit()
 
-    def __init__(self, proc_log, max_thread=None, timeout=1, init_timeout=DATABASE_INIT_TIMEOUT):
+    def __init__(
+        self,
+        proc_log,
+        max_thread=None,
+        timeout=1,
+        init_timeout=DATABASE_INIT_TIMEOUT,
+        max_cache_size=DATABASE_CACHE_MAX_SIZE,
+    ):
         self.proc_log = proc_log
         self.timeout = timeout
         self.init_timeout = max(timeout, init_timeout)
-        self.cache = {}
+        self.max_cache_size = max(1, int(max_cache_size))
+        self.cache = OrderedDict()
+        self._cache_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._namespace_lock = threading.Lock()
         self.namespace_list = []
         self._thread_pool = PoolExecutor(max_thread, initializer=self.__init_thread)
         self.__conn_all = {}
@@ -159,8 +242,21 @@ class DataBaseAPI:
     def __init_thread(self):
         "线程池中每个线程的初始化过程，进行数据库连接"
         name = threading.current_thread().name
+        db_dir = os.path.dirname(os.path.abspath(DATABASE_PATH))
+        if db_dir:
+            os.makedirs(db_dir, exist_ok=True)
         # 为方便在主线程一并关闭所有连接 check_same_thread 设为 False
-        conn = sqlite3.connect(database=DATABASE_PATH, timeout=self.timeout, check_same_thread=False)
+        conn = sqlite3.connect(
+            database=DATABASE_PATH,
+            timeout=max(5.0, float(self.timeout)),
+            check_same_thread=False,
+        )
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+        except Exception:
+            pass
         self.__conn_all[name] = conn
         # self.proc_log(0, f"thread init <{name}>")
 
@@ -168,19 +264,32 @@ class DataBaseAPI:
         "具体的运行函数，传入的是形如 `[(sql, param), (sql, param), (sql, param)]` 的操作指令队列"
         name = threading.current_thread().name
         conn = self.__conn_all[name]
+        has_write = any(
+            not (data if isinstance(data, str) else data[0])
+            .lstrip().upper().startswith(("SELECT", "PRAGMA USER_VERSION ;"))
+            for data in script_list
+        )
+        if has_write:
+            with self._write_lock:
+                return self._execute_script(conn, script_list)
+        return self._execute_script(conn, script_list)
+
+    def _execute_script(self, conn, script_list):
         with self._sqlconn(conn, self.proc_log) as cur:
             res = {}
-            for data in script_list:
-                # self.proc_log(0, str(data))
+            for idx, data in enumerate(script_list):
                 if isinstance(data, str):
                     sql = data
                     cur.execute(sql)
-                    res[sql] = cur.fetchall()
+                    rows = cur.fetchall()
+                    res[sql] = rows
+                    res[idx] = rows
                 else:
                     sql = data[0]
                     param = data[1]
                     cur.execute(sql, param)
-                    res[str((sql, param))] = cur.fetchall()
+                    rows = cur.fetchall()
+                    res[idx] = rows
             return res
 
     def _init_database(self):
@@ -210,17 +319,18 @@ class DataBaseAPI:
             namespace_hash = "unity"
         else:
             namespace_hash = get_namespace_hash(namespace)
-        if namespace in self.namespace_list:
-            return True
+        with self._namespace_lock:
+            if namespace in self.namespace_list:
+                return True
 
-        sql_list = [
-            DATABASE_SQL["create.table.namespace"].format(namespace_hash=namespace_hash),
-            DATABASE_SQL["create.trigger.namespace"].format(namespace_hash=namespace_hash),
-            (DATABASE_SQL["insert.table_master"], {"hash_namespace": namespace_hash, "str_namespace": namespace})
-        ]
-        self._execmany(sql_list, timeout=self.init_timeout)
-        self.namespace_list.append(namespace)
-        return True
+            sql_list = [
+                DATABASE_SQL["create.table.namespace"].format(namespace_hash=namespace_hash),
+                DATABASE_SQL["create.trigger.namespace"].format(namespace_hash=namespace_hash),
+                (DATABASE_SQL["insert.table_master"], {"hash_namespace": namespace_hash, "str_namespace": namespace})
+            ]
+            self._execmany(sql_list, timeout=self.init_timeout)
+            self.namespace_list.append(namespace)
+            return True
 
     def _execmany(self, sql_list, timeout=None):
         """
@@ -233,21 +343,38 @@ class DataBaseAPI:
         """
         低层次接口函数，直接运行对应的 sql 指令，完成数据库操作
         """
-        # self.proc_log(0, f"{sql}, {param}")
         if timeout is None:
             timeout = self.timeout
         if param is None:
-            r = self._thread_pool.submit(self.__run_sql_thread, [sql,])
-            return r.result(timeout)[sql]
+            r = self._thread_pool.submit(self.__run_sql_thread, [sql])
+            res = r.result(timeout)
+            return res[0] if 0 in res else res[sql]
         else:
             r = self._thread_pool.submit(self.__run_sql_thread, [(sql, param)])
-            return r.result(timeout)[str((sql, param))]
-        # else:
-        #     return r
+            res = r.result(timeout)
+            return res[0]
+
+    def _cache_get(self, cache_key):
+        with self._cache_lock:
+            if cache_key not in self.cache:
+                return False, None
+            val = self.cache[cache_key]
+            if isinstance(self.cache, OrderedDict):
+                self.cache.move_to_end(cache_key)
+            return True, val
+
+    def _cache_set(self, cache_key, val_raw):
+        with self._cache_lock:
+            self.cache[cache_key] = val_raw
+            if isinstance(self.cache, OrderedDict):
+                self.cache.move_to_end(cache_key)
+                while len(self.cache) > self.max_cache_size:
+                    self.cache.popitem(last=False)
 
     def clean_cache(self):
-        "清空 cache 中的内容，同时运行垃圾回收（由于是直接赋值然后去垃圾回收，属于原子操作，不用管多线程）"
-        self.cache = {}
+        "清空 cache 中的内容，同时运行垃圾回收"
+        with self._cache_lock:
+            self.cache = OrderedDict()
         gc.collect()
 
     def stop(self):
@@ -285,12 +412,12 @@ class DataBaseAPI:
         namespace_hashed = get_namespace_hash(namespace)
         cache_key = get_hash(namespace_hashed, basic_hashed, key)
         # 缓存的键通过 命名空间+basichash+键名计算得出，如果存在则直接返回
-        res = self.cache.get(cache_key, None)
-        if res is not None:
+        hit, cached_val = self._cache_get(cache_key)
+        if hit:
             if pkl:
-                return pickle.loads(res)
+                return _deserialize_structured(cached_val)
             else:
-                return res
+                return cached_val
 
         sql_this = DATABASE_SQL["select.namespace.conf"].format(namespace_hash=namespace_hashed)
         param = {
@@ -303,9 +430,9 @@ class DataBaseAPI:
             return default_value
         else:
             val_raw = res[0][0]
-            self.cache[cache_key] = val_raw
+            self._cache_set(cache_key, val_raw)
             if pkl:
-                return pickle.loads(val_raw)
+                return _deserialize_structured(val_raw)
             else:
                 return val_raw
 
@@ -336,11 +463,9 @@ class DataBaseAPI:
         cache_key = get_hash(namespace_hashed, basic_hashed, key)
 
         if pkl:
-            val_raw = pickle.dumps(value)
+            val_raw = _serialize_structured(value)
         else:
             val_raw = value
-
-        self.cache[cache_key] = val_raw
 
         sql_this = DATABASE_SQL["insert.namespace"].format(namespace_hash=namespace_hashed)
         param = {
@@ -349,6 +474,7 @@ class DataBaseAPI:
             "raw_value": val_raw,
         }
         self._exec(sql_this, param)
+        self._cache_set(cache_key, val_raw)
         return True
 
     def get_user_config(
@@ -518,13 +644,13 @@ class DataBaseAPI:
         `default_value`: 当该配置项不存在时，返回这个值，默认为 None
         `pkl`: 是否采用 pickle 进行序列化和反序列化 (如果为真，可以通过这个方式保存很多python内置数据结构和实例类型) 默认为 False
         """
-        platfrom = plugin_event.platform["platform"]
-        group_id = plugin_event.data.group_id
-        host_id = plugin_event.data.host_id
+        platform_name = plugin_event.platform["platform"]
+        group_id = getattr(plugin_event.data, "group_id", None)
+        host_id = getattr(plugin_event.data, "host_id", None)
         return self.get_group_config(
             namespace=namespace,
             key=key,
-            platform=platfrom,
+            platform=platform_name,
             group_id=group_id,
             host_id=host_id,
             default_value=default_value,
@@ -542,14 +668,14 @@ class DataBaseAPI:
         `plugin_event`: OlivOS 框架的事件对象
         `pkl`: 是否采用 pickle 进行序列化和反序列化 (如果为真，可以通过这个方式保存很多python内置数据结构和实例类型) 默认为 False
         """
-        platfrom = plugin_event.platform["platform"]
-        group_id = plugin_event.data.group_id
-        host_id = plugin_event.data.host_id
+        platform_name = plugin_event.platform["platform"]
+        group_id = getattr(plugin_event.data, "group_id", None)
+        host_id = getattr(plugin_event.data, "host_id", None)
         return self.set_group_config(
             namespace=namespace,
             key=key,
             value=value,
-            platform=platfrom,
+            platform=platform_name,
             group_id=group_id,
             host_id=host_id,
             pkl=pkl

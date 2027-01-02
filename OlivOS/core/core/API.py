@@ -24,6 +24,8 @@ import inspect
 import ctypes
 import html
 import os
+import queue
+import re
 import weakref
 
 from functools import wraps
@@ -33,6 +35,9 @@ import OlivOS
 from OlivOS.core.info.infoAPI import OlivOS_Version  # noqa
 
 mod_global_name = sys.modules[__name__]
+_NON_CODE_HTML_ENTITY_RE = re.compile(
+    r'&(?!amp;|#91;|#93;|#44;)(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);'
+)
 
 
 class Control(object):
@@ -113,12 +118,13 @@ class accountActivity(object):
         if slot is None:
             return False
         value = time.monotonic() if when is None else when
-        current = self._seen[slot]
-        # 只接受比现有记录更新的时刻（按绝对值比较；负值代表明确离线）：
-        # 迟到的旧心跳不能把较新的在线/离线状态顶掉。
-        if current != 0 and abs(value) < abs(current):
-            return True
-        self._seen[slot] = value
+        with self._seen.get_lock():
+            current = self._seen[slot]
+            # 只接受比现有记录更新的时刻（按绝对值比较；负值代表明确离线）：
+            # 迟到的旧心跳不能把较新的在线/离线状态顶掉。
+            if current != 0 and abs(value) < abs(current):
+                return True
+            self._seen[slot] = value
         return True
 
     def mark_offline(self, bot_hash, when=None):
@@ -132,12 +138,14 @@ class accountActivity(object):
     def clear(self, bot_hash=None):
         """清掉活动记录，回到「本次运行未收到上报」的初始状态。"""
         targets = self._index.items() if bot_hash is None else [(bot_hash, self._index.get(bot_hash))]
-        for _, slot in targets:
-            if slot is not None:
-                self._seen[slot] = 0
+        with self._seen.get_lock():
+            for _, slot in targets:
+                if slot is not None:
+                    self._seen[slot] = 0
 
     def snapshot(self):
-        return {bot_hash: self._seen[slot] for bot_hash, slot in self._index.items()}
+        with self._seen.get_lock():
+            return {bot_hash: self._seen[slot] for bot_hash, slot in self._index.items()}
 
 
 def getMenuEvent(target_event):
@@ -213,8 +221,8 @@ class Event(object):
             and isinstance(Proc, OlivOS.pluginAPI.shallow)
         ):
             self.plugin_info['control_queue'] = Proc.Proc_info.control_queue
-        if type(self.log_func) is None:
-            self.log_func = Proc.log
+        if self.log_func is None and Proc is not None:
+            self.log_func = getattr(Proc, 'log', None)
         self.indeAPI = None
         self.get_Event_from_SDK()
         self.get_Event_on_Plugin()
@@ -292,14 +300,16 @@ class Event(object):
                         self.data.message_sdk.mode_rx,
                         self.data.message_sdk.data_raw
                     )
-                    # 从at部分移除name
+                    # 从at部分移除name（浅拷贝 PARA 节点，严禁原地修改共享对象）
                     at_name_removed = False
-                    for para_this in temp_message_sdk.data:
+                    for idx, para_this in enumerate(temp_message_sdk.data):
                         if type(para_this) is OlivOS.messageAPI.PARA.at:
                             if para_this.data.get('name') is not None:
+                                copied_para = para_this.copy()
                                 new_data = para_this.data.copy()
                                 del new_data['name']
-                                para_this.data = new_data
+                                copied_para.data = new_data
+                                temp_message_sdk.data[idx] = copied_para
                                 at_name_removed = True
                     # 使用临时副本生成消息
                     if (
@@ -338,7 +348,10 @@ class Event(object):
 
     def _html_unescape_if_str(self, value):
         if isinstance(value, str):
-            return html.unescape(value)
+            if '&' not in value:
+                return value
+            # 保留 CQ/OP 定界符转义实体（&amp;/&#91;/&#93;/&#44;），防止序列化后再反转义触发代码段注入
+            return _NON_CODE_HTML_ENTITY_RE.sub(lambda m: html.unescape(m.group(0)), value)
         return value
 
     def _normalize_message_entities(self):
@@ -784,7 +797,7 @@ class Event(object):
                 if flag_log and event_obj is not None:
                     if warppedRes is None:
                         callback_msg = 'done'
-                    elif not (warppedRes.__class__.__base__ is dict):
+                    elif not isinstance(warppedRes, dict):
                         pass
                     elif not ('active' in warppedRes):
                         callback_msg = 'done'
@@ -848,7 +861,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__set_block(enable, flag_log=True)
+            self.__set_block(enable, flag_log=flag_log)
 
     def __message_router(self, message):
         tmp_message_obj = None
@@ -973,9 +986,9 @@ class Event(object):
         tmp_message_obj = None
         tmp_message_log = None
         [tmp_message, tmp_message_obj] = self.__message_router(message)
-        tmp_message = message
-        if tmp_message is None:
+        if tmp_message is None or tmp_message_obj is None:
             return
+        tmp_message = tmp_message_obj
         if checkByListOrEqual(
                 self.plugin_info['func_type'],
                 [
@@ -1141,10 +1154,7 @@ class Event(object):
         elif self.platform['sdk'] == 'onebot':
             if self.platform['model'] in OlivOS.onebotV12LinkServerAPI.gCheckList:
                 if flag_type == 'private':
-                    if (
-                        'host_id' in self.data.__dict__
-                        and self.data.host_id is not None
-                    ):
+                    if host_id is not None:
                         # 此处缺少接口
                         pass
                     else:
@@ -1156,10 +1166,7 @@ class Event(object):
                         OlivOS.onebotV12SDK.event_action.send_group_msg(self, target_id, tmp_message)
             elif self.platform['model'] in OlivOS.flaskServerAPI.gCheckList:
                 if flag_type == 'private':
-                    if (
-                        'host_id' in self.data.__dict__
-                        and self.data.host_id is not None
-                    ):
+                    if host_id is not None:
                         # 此处缺少接口
                         pass
                     else:
@@ -1173,10 +1180,7 @@ class Event(object):
                         res_data = OlivOS.onebotSDK.event_action.send_group_msg(self, target_id, tmp_message)
             elif self.platform['model'] in OlivOS.onebotV11HostServerAPI.gCheckList:
                 if flag_type == 'private':
-                    if (
-                        'host_id' in self.data.__dict__
-                        and self.data.host_id is not None
-                    ):
+                    if host_id is not None:
                         # 此处缺少接口
                         pass
                     else:
@@ -1190,10 +1194,7 @@ class Event(object):
                         res_data = OlivOS.onebotSDK.event_action.send_group_msg(self, target_id, tmp_message)
             elif self.platform['model'] in OlivOS.onebotV11LinkServerAPI.gCheckList:
                 if flag_type == 'private':
-                    if (
-                        'host_id' in self.data.__dict__
-                        and self.data.host_id is not None
-                    ):
+                    if host_id is not None:
                         # 此处缺少接口
                         pass
                     else:
@@ -1532,7 +1533,7 @@ class Event(object):
         if remote:
             pass
         else:
-            res_data = self.__get_msg(message_id, flag_log=True)
+            res_data = self.__get_msg(message_id, flag_log=flag_log)
         return res_data
 
     @callbackLogger('get_forward_msg')
@@ -1575,7 +1576,7 @@ class Event(object):
         if remote:
             pass
         else:
-            res_data = self.__get_forward_msg(message_id, flag_log=True)
+            res_data = self.__get_forward_msg(message_id, flag_log=flag_log)
         return res_data
 
     @callbackLogger('send_group_forward_msg')
@@ -1608,7 +1609,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__send_group_forward_msg(group_id, messages, flag_log=True)
+            self.__send_group_forward_msg(group_id, messages, flag_log=flag_log)
 
     @callbackLogger('send_private_forward_msg')
     def __send_private_forward_msg(self, user_id, messages, flag_log=True):
@@ -1640,7 +1641,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__send_private_forward_msg(user_id, messages, flag_log=True)
+            self.__send_private_forward_msg(user_id, messages, flag_log=flag_log)
 
     @callbackLogger('set_essence_msg')
     def __set_essence_msg(self, message_id, flag_log=True):
@@ -1681,7 +1682,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__set_essence_msg(message_id, flag_log=True)
+            self.__set_essence_msg(message_id, flag_log=flag_log)
 
     @callbackLogger('delete_essence_msg')
     def __delete_essence_msg(self, message_id, flag_log=True):
@@ -1722,7 +1723,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__delete_essence_msg(message_id, flag_log=True)
+            self.__delete_essence_msg(message_id, flag_log=flag_log)
 
     @callbackLogger('send_like')
     def __send_like(self, user_id, times, flag_log=True):
@@ -1753,7 +1754,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__send_like(user_id, times, flag_log=True)
+            self.__send_like(user_id, times, flag_log=flag_log)
 
     @callbackLogger('send_group_sign')
     def __send_group_sign(self, group_id, flag_log=True):
@@ -1784,7 +1785,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__send_group_sign(group_id, flag_log=True)
+            self.__send_group_sign(group_id, flag_log=flag_log)
 
     @callbackLogger('get_essence_msg_list')
     def __get_essence_msg_list(self, group_id, flag_log=True):
@@ -1837,7 +1838,7 @@ class Event(object):
         if remote:
             pass
         else:
-            return self.__get_essence_msg_list(group_id, flag_log=True)
+            return self.__get_essence_msg_list(group_id, flag_log=flag_log)
 
     @callbackLogger('get_group_ignore_add_request')
     def __get_group_ignore_add_request(self, group_id=None, flag_log=True):
@@ -1882,7 +1883,7 @@ class Event(object):
         if remote:
             pass
         else:
-            return self.__get_group_ignore_add_request(group_id, flag_log=True)
+            return self.__get_group_ignore_add_request(group_id, flag_log=flag_log)
 
     @callbackLogger('get_doubt_friends_add_request')
     def __get_doubt_friends_add_request(self, count=50, flag_log=True):
@@ -1928,7 +1929,7 @@ class Event(object):
         if remote:
             pass
         else:
-            return self.__get_doubt_friends_add_request(count, flag_log=True)
+            return self.__get_doubt_friends_add_request(count, flag_log=flag_log)
 
     @callbackLogger('set_doubt_friends_add_request')
     def __set_doubt_friends_add_request(self, flag, approve=True, flag_log=True):
@@ -1966,7 +1967,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__set_doubt_friends_add_request(flag, approve, flag_log=True)
+            self.__set_doubt_friends_add_request(flag, approve, flag_log=flag_log)
 
     @callbackLogger('get_group_system_msg')
     def __get_group_system_msg(self, count=50, flag_log=True):
@@ -2023,7 +2024,7 @@ class Event(object):
         if remote:
             pass
         else:
-            return self.__get_group_system_msg(count, flag_log=True)
+            return self.__get_group_system_msg(count, flag_log=flag_log)
 
     @callbackLogger('group_poke')
     def __group_poke(self, group_id, user_id, flag_log=True):
@@ -2057,7 +2058,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__group_poke(group_id, user_id, flag_log=True)
+            self.__group_poke(group_id, user_id, flag_log=flag_log)
 
     @callbackLogger('get_group_notice')
     def __get_group_notice(self, group_id, flag_log=True):
@@ -2110,7 +2111,7 @@ class Event(object):
         if remote:
             pass
         else:
-            return self.__get_group_notice(group_id, flag_log=True)
+            return self.__get_group_notice(group_id, flag_log=flag_log)
 
     @callbackLogger('send_group_notice')
     def __send_group_notice(self, group_id, content, image=None, flag_log=True, **kwargs):
@@ -2158,7 +2159,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__send_group_notice(group_id, content, image, flag_log=True, **kwargs)
+            self.__send_group_notice(group_id, content, image, flag_log=flag_log, **kwargs)
 
     @callbackLogger('del_group_notice')
     def __del_group_notice(self, group_id, notice_id, flag_log=True):
@@ -2187,7 +2188,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__del_group_notice(group_id, notice_id, flag_log=True)
+            self.__del_group_notice(group_id, notice_id, flag_log=flag_log)
 
     @callbackLogger('friend_poke')
     def __friend_poke(self, user_id, flag_log=True):
@@ -2220,7 +2221,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__friend_poke(user_id, flag_log=True)
+            self.__friend_poke(user_id, flag_log=flag_log)
 
     @callbackLogger('set_group_kick')
     def __set_group_kick(self, group_id, user_id, host_id, reject_add_request, flag_log=True):
@@ -2303,7 +2304,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__set_group_kick(group_id, user_id, host_id, reject_add_request, flag_log=True)
+            self.__set_group_kick(group_id, user_id, host_id, reject_add_request, flag_log=flag_log)
 
     @callbackLogger('set_group_ban')
     def __set_group_ban(self, group_id, user_id, host_id, duration, flag_log=True):
@@ -2369,7 +2370,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__set_group_ban(group_id, user_id, host_id, duration, flag_log=True)
+            self.__set_group_ban(group_id, user_id, host_id, duration, flag_log=flag_log)
 
     @callbackLogger('set_group_anonymous_ban')
     def __set_group_anonymous_ban(self, group_id, anonymous, anonymous_flag, host_id, duration, flag_log=True):
@@ -2397,7 +2398,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__set_group_anonymous_ban(group_id, anonymous, anonymous_flag, host_id, duration, flag_log=True)
+            self.__set_group_anonymous_ban(group_id, anonymous, anonymous_flag, host_id, duration, flag_log=flag_log)
 
     @callbackLogger('set_group_whole_ban')
     def __set_group_whole_ban(self, group_id, enable, host_id, flag_log=True):
@@ -2433,7 +2434,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__set_group_whole_ban(group_id, enable, host_id, flag_log=True)
+            self.__set_group_whole_ban(group_id, enable, host_id, flag_log=flag_log)
 
     @callbackLogger('set_group_admin')
     def __set_group_admin(self, group_id, user_id, enable, host_id, flag_log=True):
@@ -2471,7 +2472,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__set_group_admin(group_id, user_id, enable, host_id, flag_log=True)
+            self.__set_group_admin(group_id, user_id, enable, host_id, flag_log=flag_log)
 
     @callbackLogger('set_group_anonymous')
     def __set_group_anonymous(self, group_id, enable, host_id, flag_log=True):
@@ -2495,7 +2496,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__set_group_anonymous(group_id, enable, host_id, flag_log=True)
+            self.__set_group_anonymous(group_id, enable, host_id, flag_log=flag_log)
 
     @callbackLogger('set_group_card')
     def __set_group_card(self, group_id, user_id, card, host_id, flag_log=True):
@@ -2548,7 +2549,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__set_group_card(group_id, user_id, card, host_id, flag_log=True)
+            self.__set_group_card(group_id, user_id, card, host_id, flag_log=flag_log)
 
     @callbackLogger('set_group_name')
     def __set_group_name(self, group_id, group_name, host_id, flag_log=True):
@@ -2598,7 +2599,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__set_group_name(group_id, group_name, host_id, flag_log=True)
+            self.__set_group_name(group_id, group_name, host_id, flag_log=flag_log)
 
     @callbackLogger('set_group_leave')
     def __set_group_leave(self, group_id, host_id, is_dismiss, flag_log=True):
@@ -2654,7 +2655,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__set_group_leave(group_id, host_id, is_dismiss, flag_log=True)
+            self.__set_group_leave(group_id, host_id, is_dismiss, flag_log=flag_log)
 
     @callbackLogger('set_group_special_title')
     def __set_group_special_title(self, group_id, user_id, special_title, duration, host_id, flag_log=True):
@@ -2700,7 +2701,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__set_group_special_title(group_id, user_id, special_title, duration, host_id, flag_log=True)
+            self.__set_group_special_title(group_id, user_id, special_title, duration, host_id, flag_log=flag_log)
 
     @callbackLogger('set_friend_add_request')
     def __set_friend_add_request(self, flag, approve, remark, flag_log=True):
@@ -2739,7 +2740,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__set_friend_add_request(flag, approve, remark, flag_log=True)
+            self.__set_friend_add_request(flag, approve, remark, flag_log=flag_log)
 
     @callbackLogger('set_group_add_request')
     def __set_group_add_request(self, flag, sub_type, approve, reason, flag_log=True):
@@ -2787,7 +2788,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__set_group_add_request(flag, sub_type, approve, reason, flag_log=True)
+            self.__set_group_add_request(flag, sub_type, approve, reason, flag_log=flag_log)
 
     def __get_login_info(self, flag_log=True):
         res_data = None
@@ -2855,7 +2856,7 @@ class Event(object):
         if remote:
             pass
         else:
-            res_data = self.__get_login_info(flag_log=True)
+            res_data = self.__get_login_info(flag_log=flag_log)
         return res_data
 
     @callbackLogger('get_stranger_info', ['name', 'id'])
@@ -2897,7 +2898,7 @@ class Event(object):
         if remote:
             pass
         else:
-            res_data = self.__get_stranger_info(user_id, no_cache, flag_log=True)
+            res_data = self.__get_stranger_info(user_id, no_cache, flag_log=flag_log)
         return res_data
 
     @callbackLogger('get_friend_list')
@@ -2931,7 +2932,7 @@ class Event(object):
         if remote:
             pass
         else:
-            res_data = self.__get_friend_list(flag_log=True)
+            res_data = self.__get_friend_list(flag_log=flag_log)
         return res_data
 
     @callbackLogger('get_group_info', ['name', 'id'])
@@ -3001,7 +3002,7 @@ class Event(object):
         if remote:
             pass
         else:
-            res_data = self.__get_group_info(group_id, host_id, no_cache, flag_log=True)
+            res_data = self.__get_group_info(group_id, host_id, no_cache, flag_log=flag_log)
         return res_data
 
     @callbackLogger('get_group_list')
@@ -3055,7 +3056,7 @@ class Event(object):
         if remote:
             pass
         else:
-            res_data = self.__get_group_list(flag_log=True)
+            res_data = self.__get_group_list(flag_log=flag_log)
         return res_data
 
     @callbackLogger('get_group_member_info', ['name', 'id', 'group_id'])
@@ -3122,7 +3123,7 @@ class Event(object):
         if remote:
             pass
         else:
-            res_data = self.__get_group_member_info(group_id, user_id, host_id, no_cache, flag_log=True)
+            res_data = self.__get_group_member_info(group_id, user_id, host_id, no_cache, flag_log=flag_log)
         return res_data
 
     @callbackLogger('get_group_member_list')
@@ -3194,7 +3195,7 @@ class Event(object):
         if remote:
             pass
         else:
-            res_data = self.__get_group_member_list(group_id, host_id, flag_log=True)
+            res_data = self.__get_group_member_list(group_id, host_id, flag_log=flag_log)
         return res_data
 
     @callbackLogger('get_host_list')
@@ -3218,7 +3219,7 @@ class Event(object):
         if remote:
             pass
         else:
-            res_data = self.__get_host_list(flag_log=True)
+            res_data = self.__get_host_list(flag_log=flag_log)
         return res_data
 
     @callbackLogger('get_host_info', ['name', 'id'])
@@ -3242,7 +3243,7 @@ class Event(object):
         if remote:
             pass
         else:
-            res_data = self.__get_host_info(host_id, flag_log=True)
+            res_data = self.__get_host_info(host_id, flag_log=flag_log)
         return res_data
 
     @callbackLogger('can_send_image')
@@ -3276,7 +3277,7 @@ class Event(object):
         if remote:
             pass
         else:
-            res_data = self.__can_send_image(flag_log=True)
+            res_data = self.__can_send_image(flag_log=flag_log)
         return res_data
 
     @callbackLogger('can_send_record')
@@ -3310,7 +3311,7 @@ class Event(object):
         if remote:
             pass
         else:
-            res_data = self.__can_send_record(flag_log=True)
+            res_data = self.__can_send_record(flag_log=flag_log)
         return res_data
 
     @callbackLogger('get_status')
@@ -3345,7 +3346,7 @@ class Event(object):
         if remote:
             pass
         else:
-            res_data = self.__get_status(flag_log=True)
+            res_data = self.__get_status(flag_log=flag_log)
         return res_data
 
     @callbackLogger('get_version_info')
@@ -3381,7 +3382,7 @@ class Event(object):
         if remote:
             pass
         else:
-            res_data = self.__get_version_info(flag_log=True)
+            res_data = self.__get_version_info(flag_log=flag_log)
         return res_data
 
     # 文件相关接口
@@ -3780,7 +3781,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__rename_group_file_folder(group_id, folder_id, new_folder_name, flag_log=True)
+            self.__rename_group_file_folder(group_id, folder_id, new_folder_name, flag_log=flag_log)
 
     @callbackLogger('rename_group_file')
     def __rename_group_file(self, group_id, file_id, current_parent_directory, new_name, flag_log=True):
@@ -3826,7 +3827,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__rename_group_file(group_id, file_id, current_parent_directory, new_name, flag_log=True)
+            self.__rename_group_file(group_id, file_id, current_parent_directory, new_name, flag_log=flag_log)
 
     @callbackLogger('set_group_file_forever')
     def __set_group_file_forever(self, group_id, file_id, flag_log=True):
@@ -3860,7 +3861,7 @@ class Event(object):
         if remote:
             pass
         else:
-            self.__set_group_file_forever(group_id, file_id, flag_log=True)
+            self.__set_group_file_forever(group_id, file_id, flag_log=flag_log)
 
     @callbackLogger('set_msg_emoji_like')
     def __set_msg_emoji_like(self, message_id, emoji_id, is_set=True, group_id=None, flag_log=True):
@@ -4047,23 +4048,28 @@ class Proc_templet(object):
                 raise
         finally:
             stop_event.set()
+            with _proc_control_rx_lock:
+                _proc_control_rx_runtime.pop(self, None)
 
     def on_control_rx_init(self):
         with _proc_control_rx_lock:
             runtime = _proc_control_rx_runtime.get(self)
         stop_event = runtime['stop'] if runtime is not None else None
         while stop_event is None or not stop_event.is_set():
-            if self.Proc_info.control_rx_queue.empty():
+            try:
+                packet = self.Proc_info.control_rx_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            except (EOFError, OSError, ValueError):
+                break
+            except Exception:
                 if stop_event is not None:
-                    stop_event.wait(0.02)
-                else:
-                    time.sleep(0.02)
-            else:
-                try:
-                    packet = self.Proc_info.control_rx_queue.get(block=False)
-                except Exception:
-                    continue
+                    stop_event.wait(0.05)
+                continue
+            try:
                 self.on_control_rx(packet)
+            except Exception:
+                traceback.print_exc()
 
     def on_control_rx(self, packet):
         # print("!!!! " + self.Proc_name + str(packet.__dict__))

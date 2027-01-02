@@ -1,7 +1,11 @@
 '''插件 IOStream 状态机的回归测试。'''
 
+import json
+import os
 import pickle
 from types import SimpleNamespace
+
+import pytest
 
 from OlivOS.userModule.IOStream import IO_construct
 
@@ -16,19 +20,19 @@ def _event(message, user_id='42', group_id=None, host_id=None, platform='qq'):
 
 
 def _paths(plugin):
-    log = 'plugin/tmp/Input/{}_input_log.pickle'.format(plugin)
+    log = 'plugin/tmp/Input/{}_input_log.json'.format(plugin)
     cache_dir = 'plugin/tmp/Input/input_data'
     return log, cache_dir
 
 
 def _load(path):
-    with open(path, 'rb') as stream:
-        return pickle.load(stream)
+    with open(path, 'r', encoding='utf-8') as stream:
+        return json.load(stream)
 
 
 def _dump(path, value):
-    with open(path, 'wb') as stream:
-        pickle.dump(value, stream)
+    with open(path, 'w', encoding='utf-8') as stream:
+        json.dump(value, stream, ensure_ascii=False)
 
 
 def _callback(calls, new_index=None):
@@ -54,7 +58,7 @@ def test_group_stream_advances_and_finishes_at_last_step():
     log = _load(log_path)
     state = log['qq']['group']['9']['all']
     assert state['index'] == 1
-    cache_path = cache_dir + '/' + state['cache_file_name'] + '.pickle'
+    cache_path = cache_dir + '/' + state['cache_file_name'] + '.json'
     assert _load(cache_path)['visited'] == ['start 7']
     assert calls[0][1] == ('7',)
 
@@ -87,7 +91,7 @@ def test_timeout_does_not_invoke_callback_or_change_cursor():
     calls = []
     log_path, cache_dir = _paths(plugin)
     __import__('os').makedirs(cache_dir, exist_ok=True)
-    _dump(cache_dir + '/timeout.pickle', {'input_history_data': []})
+    _dump(cache_dir + '/timeout.json', {'input_history_data': []})
     _dump(log_path, {'qq': {
         'group': {'9': {'42': {}, 'all': {
             'index': 0, 'time': 0, 'cache_file_name': 'timeout'}}},
@@ -181,3 +185,25 @@ def test_finished_empty_stream_removes_absent_cache_without_error():
     }})
     IO_construct(_event('ignored', group_id='9'), [], plugin, mode=1)
     assert _load(log_path)['qq']['group']['9']['all'] == {}
+
+
+def test_path_traversal_plugin_name_rejected():
+    with pytest.raises(ValueError):
+        IO_construct(_event('go', group_id='9'), [{'re': 'go'}], '../evil', mode=1)
+
+
+def test_legacy_pickle_refused_by_default_and_migrated_when_opted_in(monkeypatch):
+    plugin = 'legacy_stream'
+    legacy_log = 'plugin/tmp/Input/{}_input_log.pickle'.format(plugin)
+    os.makedirs(os.path.dirname(legacy_log), exist_ok=True)
+    with open(legacy_log, 'wb') as f:
+        pickle.dump({'qq': {'group': {}, 'private': {'42': {}}}}, f)
+    monkeypatch.delenv('OLIVOS_ALLOW_LEGACY_PICKLE', raising=False)
+    with pytest.raises(RuntimeError):
+        IO_construct(_event('go'), [{'re': 'go', 'function': _callback([])}], plugin, mode=2)
+
+    monkeypatch.setenv('OLIVOS_ALLOW_LEGACY_PICKLE', '1')
+    calls = []
+    IO_construct(_event('go'), [{'re': 'go', 'function': _callback(calls, new_index=99)}], plugin, mode=2)
+    assert len(calls) == 1
+    assert os.path.exists('plugin/tmp/Input/{}_input_log.json'.format(plugin))

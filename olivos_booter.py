@@ -304,11 +304,11 @@ def _windows_security(path, tighten=False):
             kernel.LocalFree(descriptor)
         if security.value:
             kernel.LocalFree(security)
-        if file_handle is not None:
+        if file_handle:
             kernel.CloseHandle(file_handle)
         if sid_text:
             kernel.LocalFree(ctypes.cast(sid_text, pointer))
-        if token:
+        if token.value:
             kernel.CloseHandle(token)
 
 
@@ -819,6 +819,11 @@ class _WindowsInstaller:
         import win32event
         import win32security as security
         prefix = 'Local\\OlivOS.Update.' + host['transaction_id']
+        self.commit = None
+        self.process = None
+        token = None
+        ready = None
+        succeeded = False
         try:
             attributes = pywintypes.SECURITY_ATTRIBUTES()
             token = security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
@@ -837,8 +842,32 @@ class _WindowsInstaller:
             self.process = _request_consent(helper, parameters)
             if win32event.WaitForMultipleObjects([self.process, ready], False, int(_PREPARE_TIMEOUT * 1000)) != 1:
                 raise UpdatePermissionError('The Windows installer could not prepare the replacement')
+            succeeded = True
         except pywintypes.error as error:
             raise UpdatePermissionError('Windows update authorization failed') from error
+        finally:
+            for handle in (ready, token):
+                if handle is not None:
+                    try:
+                        win32api.CloseHandle(handle)
+                    except Exception:
+                        pass
+            if not succeeded:
+                self.close()
+
+    def close(self):
+        try:
+            import win32api
+        except Exception:
+            return
+        for attr in ('commit', 'process'):
+            handle = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if handle is not None:
+                try:
+                    win32api.CloseHandle(handle)
+                except Exception:
+                    pass
 
     def check(self):
         import win32event
@@ -848,10 +877,13 @@ class _WindowsInstaller:
     def install(self):
         import win32event
         import win32process
-        win32event.SetEvent(self.commit)
-        if (win32event.WaitForSingleObject(self.process, int(_RELEASE_TIMEOUT * 1000)) != win32event.WAIT_OBJECT_0
-                or win32process.GetExitCodeProcess(self.process) != 0):
-            raise BooterError('Windows could not replace OlivOS; check file permissions and locks')
+        try:
+            win32event.SetEvent(self.commit)
+            if (win32event.WaitForSingleObject(self.process, int(_RELEASE_TIMEOUT * 1000)) != win32event.WAIT_OBJECT_0
+                    or win32process.GetExitCodeProcess(self.process) != 0):
+                raise BooterError('Windows could not replace OlivOS; check file permissions and locks')
+        finally:
+            self.close()
 
 
 def new_update_directory():
@@ -1428,53 +1460,57 @@ def _temporary_update(transaction, executable):
             raise BooterError('Old core exited before candidate preflight')
         _check_candidate(root, nonce, manifest, host)
         installer = None
-        if host.get('elevate'):
-            installer = _WindowsInstaller(host)
-        else:
-            # 真正尝试同目录创建，不能只依赖 os.access 的提示。
-            fd, probe = tempfile.mkstemp(prefix='.olivos-write-probe-', dir=os.path.dirname(host['target']))
-            os.close(fd)
-            try:
-                if os.name == 'nt':
-                    # 先以新建文件的原始继承权限模拟安装锁，再检查替换文件的权限复制。
-                    try:
-                        _private(probe)
-                    except BooterError as error:
-                        raise BooterError('Cannot secure the Windows update lock: %s' % error) from None
-                _copy_permissions(host['target'], probe)
-            finally:
-                os.unlink(probe)
-        _tx_write(root, nonce, transaction, 'temp-status.json', dict(ownership, state='ready'))
-        while True:
-            if installer:
-                installer.check()
-            command = _tx_read(root, nonce, transaction, 'command.json', optional=True)
-            if command and command.get('decision') == 'cancel':
-                _tx_write(root, nonce, transaction, 'temp-status.json', dict(ownership, state='cancelled'))
-                return 0
-            if command and command.get('decision') == 'commit':
-                break
-            if not _alive(host['old_parent']):
+        try:
+            if host.get('elevate'):
+                installer = _WindowsInstaller(host)
+            else:
+                # 真正尝试同目录创建，不能只依赖 os.access 的提示。
+                fd, probe = tempfile.mkstemp(prefix='.olivos-write-probe-', dir=os.path.dirname(host['target']))
+                os.close(fd)
+                try:
+                    if os.name == 'nt':
+                        # 先以新建文件的原始继承权限模拟安装锁，再检查替换文件的权限复制。
+                        try:
+                            _private(probe)
+                        except BooterError as error:
+                            raise BooterError('Cannot secure the Windows update lock: %s' % error) from None
+                    _copy_permissions(host['target'], probe)
+                finally:
+                    os.unlink(probe)
+            _tx_write(root, nonce, transaction, 'temp-status.json', dict(ownership, state='ready'))
+            while True:
+                if installer:
+                    installer.check()
                 command = _tx_read(root, nonce, transaction, 'command.json', optional=True)
-                if command and command.get('decision') == 'commit':
-                    break
                 if command and command.get('decision') == 'cancel':
                     _tx_write(root, nonce, transaction, 'temp-status.json', dict(ownership, state='cancelled'))
                     return 0
-                raise BooterError('No explicit update handoff received; candidate was not installed')
-            time.sleep(_POLL)
-        final_core = _read(root, 'core-status.json', nonce)
-        if (final_core.get('exit_reason') != UPDATE_EXIT
-                or final_core.get('transaction_id') != transaction):
-            raise BooterError('Core did not record an explicit update exit; candidate was not installed')
-        identities = [host['core'], host['core_launcher'], host['old_parent']] + host['old_outer']
-        _wait_release(identities, target=host['target'])
-        if installer:
-            installer.install()
-        else:
-            cleanup_error = _install(host)
-            if cleanup_error:
-                _report(root, nonce, cleanup_error)
+                if command and command.get('decision') == 'commit':
+                    break
+                if not _alive(host['old_parent']):
+                    command = _tx_read(root, nonce, transaction, 'command.json', optional=True)
+                    if command and command.get('decision') == 'commit':
+                        break
+                    if command and command.get('decision') == 'cancel':
+                        _tx_write(root, nonce, transaction, 'temp-status.json', dict(ownership, state='cancelled'))
+                        return 0
+                    raise BooterError('No explicit update handoff received; candidate was not installed')
+                time.sleep(_POLL)
+            final_core = _read(root, 'core-status.json', nonce)
+            if (final_core.get('exit_reason') != UPDATE_EXIT
+                    or final_core.get('transaction_id') != transaction):
+                raise BooterError('Core did not record an explicit update exit; candidate was not installed')
+            identities = [host['core'], host['core_launcher'], host['old_parent']] + host['old_outer']
+            _wait_release(identities, target=host['target'])
+            if installer:
+                installer.install()
+            else:
+                cleanup_error = _install(host)
+                if cleanup_error:
+                    _report(root, nonce, cleanup_error)
+        finally:
+            if installer is not None:
+                installer.close()
         _tx_write(root, nonce, transaction, 'temp-status.json', dict(ownership, state='installed'))
         env = _launch_env(os.environ, temporary=True, independent=True)
         process = _popen(

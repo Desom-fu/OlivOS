@@ -71,8 +71,11 @@ def test_napcat_at_keeps_metadata_out_of_match_string(qq, compatible):
                          sender={'user_id': 42, 'nickname': 'tester'})
     event.plugin_info.update(compatible_svn=compatible, message_mode_tx='old_string')
     event.get_Event_on_Plugin()
-    suffix = ',name=[昵称],带逗号' if compatible >= 190 else ''
+    suffix = ',name=&#91;昵称&#93;&#44;带逗号' if compatible >= 190 else ''
     assert event.data.message == f'[CQ:at,qq={qq}{suffix}]'
+    if compatible >= 190:
+        reparsed = OlivOS.messageAPI.Message_templet('old_string', event.data.message)
+        assert len(reparsed.data) == 1 and reparsed.data[0].data['name'] == '[昵称],带逗号'
     assert event.data.extend['napcat_at_data'] == [segment['data']]
     assert event.sdk_event.json['message'] == [segment]
 

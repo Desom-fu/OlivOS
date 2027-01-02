@@ -20,7 +20,8 @@ def test_missing_basic_uses_default_conf_reference_and_releases_patch(tmp_path, 
     config = bootConfigAPI.load_boot_config(
         'basic.json', 'patch.json', preload_print=messages.append)
 
-    assert config is OlivOS.bootDataAPI.default_Conf
+    assert config == OlivOS.bootDataAPI.default_Conf
+    assert config is not OlivOS.bootDataAPI.default_Conf
     patch = json.loads((tmp_path / 'patch.json').read_text(encoding='utf-8'))
     assert patch == {'system': {'name': 'OlivOS'}}
     assert any('init config from [basic.json] ... not hit' in item for item in messages)
@@ -33,7 +34,8 @@ def test_invalid_basic_json_falls_back_to_default_conf(tmp_path, monkeypatch):
 
     config = bootConfigAPI.load_boot_config('basic.json', 'patch.json')
 
-    assert config is OlivOS.bootDataAPI.default_Conf
+    assert config == OlivOS.bootDataAPI.default_Conf
+    assert config is not OlivOS.bootDataAPI.default_Conf
 
 
 def test_patch_merges_in_place_and_keeps_unrelated_model_fields(tmp_path, monkeypatch):

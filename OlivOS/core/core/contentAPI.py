@@ -376,22 +376,34 @@ class fake_sdk_event(object):
 
 # 通过路径转换与拼接将提供的路径重定向至指定目录
 def resourcePathTransform(ftype: str, path: str):
+    if (
+        not isinstance(ftype, str)
+        or not ftype
+        or ftype in ('.', '..')
+        or os.path.sep in ftype
+        or (os.path.altsep and os.path.altsep in ftype)
+        or '\x00' in ftype
+    ):
+        raise ValueError('Invalid resource category: %r' % (ftype,))
+    if not isinstance(path, str) or not path or '\x00' in path:
+        raise ValueError('Invalid resource path')
+    if path.startswith('\\\\') or path.startswith('//'):
+        raise ValueError('UNC resource path is not allowed')
     releaseDir('data')
     releaseDir(os.path.join('data', ftype))
     exePath = os.path.realpath('.')
-    res = None
     if os.path.isabs(path):
-        res = path
-    else:
-        res = os.path.join(
-            exePath,
-            'data',
-            ftype,
-            os.path.relpath(os.path.realpath(path), exePath)
-        )
-    return res
+        return path
+    base_dir = os.path.realpath(os.path.join(exePath, 'data', ftype))
+    candidate = os.path.realpath(os.path.join(base_dir, path))
+    try:
+        inside = os.path.commonpath([base_dir, candidate]) == base_dir
+    except ValueError:
+        inside = False
+    if not inside:
+        raise ValueError('Resource path escapes data directory: %r' % (path,))
+    return candidate
 
 
 def releaseDir(dir_path):
-    if not os.path.exists(dir_path):
-        os.makedirs(dir_path)
+    os.makedirs(dir_path, exist_ok=True)

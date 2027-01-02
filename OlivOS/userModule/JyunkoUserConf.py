@@ -17,34 +17,66 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 '''
-import pickle
+import json
 import os
+import pickle
+import tempfile
+import threading
 from typing import Any
 
-FILE_NAME = '.'+os.sep+'user'+os.sep+'UserConf.dat'
+FILE_NAME = '.' + os.sep + 'user' + os.sep + 'UserConf.dat'
+_CONF_LOCK = threading.RLock()
 
 
-def writeInto(_file: str, _obj: Any, _mode='wb'):
-    """写入文件"""
+def _allow_legacy_pickle() -> bool:
+    return os.environ.get('OLIVOS_ALLOW_LEGACY_PICKLE') == '1'
+
+
+def writeInto(_file: str, _obj: Any, _mode='w'):
+    """以 UTF-8 JSON 原子写入配置文件。"""
+    parent_dir = os.path.dirname(os.path.abspath(_file)) or 'user'
+    os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = None
     try:
-        os.mkdir('user')
-    except FileExistsError:
-        pass
-    file = open(_file, _mode)
-    pickle.dump(_obj, file)
-    file.close()
+        fd, tmp_path = tempfile.mkstemp(prefix='.jyunko-', suffix='.tmp', dir=parent_dir)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(_obj, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, _file)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def readOut(_file: str, _mode='rb'):
-    """读取文件"""
+    """读取配置文件；默认仅接受 JSON，仅在 OLIVOS_ALLOW_LEGACY_PICKLE=1 时只读迁移旧 pickle。"""
+    parent_dir = os.path.dirname(os.path.abspath(_file)) or 'user'
+    os.makedirs(parent_dir, exist_ok=True)
+    with open(_file, 'rb') as f:
+        raw = f.read()
     try:
-        os.mkdir('user')
-    except FileExistsError:
-        pass
-    file = open(_file, _mode)
-    tmpOut = pickle.load(file)
-    file.close()
-    return tmpOut
+        return json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        if not _allow_legacy_pickle():
+            raise RuntimeError(
+                'Legacy pickle file [%s] is disabled by default; '
+                'set OLIVOS_ALLOW_LEGACY_PICKLE=1 to enable read-only migration.'
+                % _file
+            )
+        return pickle.loads(raw)
+
+
+def _ensure_conf_loaded():
+    if not os.path.exists(FILE_NAME):
+        originalConf = [{'uid': {}}, {'gid': {}}]
+        writeInto(FILE_NAME, originalConf)
+        return originalConf
+    return readOut(FILE_NAME)
 
 
 def setUserConf(user_id: 'int|str', keyConf: str, val: Any):
@@ -59,17 +91,14 @@ def setUserConf(user_id: 'int|str', keyConf: str, val: Any):
 
     >>> setUserConf(plugin_event.data.user_id,"jrrp",0)
     """
-    if not os.path.exists(FILE_NAME):
-        originalConf = [{"uid": {}}, {"gid": {}}]
-        writeInto(FILE_NAME, originalConf)
-    tmpConf = readOut(FILE_NAME)
-    try:
-        tmpLst = tmpConf[0]["uid"][str(user_id)]
-    except KeyError:
-        tmpLst = tmpConf[0]["uid"][str(user_id)] = {}
-    tmpLst[keyConf] = val
-    # TODO(简律纯/2022年12月9日): 多配置项的更改.
-    writeInto(FILE_NAME, tmpConf)
+    with _CONF_LOCK:
+        tmpConf = _ensure_conf_loaded()
+        try:
+            tmpLst = tmpConf[0]['uid'][str(user_id)]
+        except KeyError:
+            tmpLst = tmpConf[0]['uid'][str(user_id)] = {}
+        tmpLst[keyConf] = val
+        writeInto(FILE_NAME, tmpConf)
 
 
 def getUserConf(user_id: 'int|str', keyConf: str, perhapsVal=None) -> Any:
@@ -86,15 +115,12 @@ def getUserConf(user_id: 'int|str', keyConf: str, perhapsVal=None) -> Any:
     >>> print(getUserConf(plugin_event.data.user_id,"jrrp",0))
     100
     """
-    if not os.path.exists(FILE_NAME):
-        originalConf = [{"uid": {}}, {"gid": {}}]
-        writeInto(FILE_NAME, originalConf)
-    tmpConf = readOut(FILE_NAME)
-    # TODO(简律纯/2022年12月9日): 多配置项的获取.
-    try:
-        return tmpConf[0]["uid"][str(user_id)][keyConf]
-    except KeyError:
-        return perhapsVal
+    with _CONF_LOCK:
+        tmpConf = _ensure_conf_loaded()
+        try:
+            return tmpConf[0]['uid'][str(user_id)][keyConf]
+        except KeyError:
+            return perhapsVal
 
 
 def setGroupConf(group_id: 'int|str', keyConf: str, val: Any):
@@ -109,17 +135,14 @@ def setGroupConf(group_id: 'int|str', keyConf: str, val: Any):
 
     >>> setUserConf(plugin_event.data.user_id,"jrrp",0)
     """
-    if not os.path.exists(FILE_NAME):
-        originalConf = [{"uid": {}}, {"gid": {}}]
-        writeInto(FILE_NAME, originalConf)
-    tmpConf = readOut(FILE_NAME)
-    try:
-        tmpLst = tmpConf[1]["gid"][str(group_id)]
-    except KeyError:
-        tmpLst = tmpConf[1]["gid"][str(group_id)] = {}
-    tmpLst[keyConf] = val
-    # TODO(简律纯/2022年12月9日): 多配置项的更改.
-    writeInto(FILE_NAME, tmpConf)
+    with _CONF_LOCK:
+        tmpConf = _ensure_conf_loaded()
+        try:
+            tmpLst = tmpConf[1]['gid'][str(group_id)]
+        except KeyError:
+            tmpLst = tmpConf[1]['gid'][str(group_id)] = {}
+        tmpLst[keyConf] = val
+        writeInto(FILE_NAME, tmpConf)
 
 
 def getGroupConf(group_id: 'int|str', keyConf: str, perhapsVal=None) -> Any:
@@ -136,12 +159,9 @@ def getGroupConf(group_id: 'int|str', keyConf: str, perhapsVal=None) -> Any:
     >>> print(getGroupConf(plugin_event.data.group_id,"许可",0))
     True
     """
-    if not os.path.exists(FILE_NAME):
-        originalConf = [{"uid": {}}, {"gid": {}}]
-        writeInto(FILE_NAME, originalConf)
-    tmpConf = readOut(FILE_NAME)
-    # TODO(简律纯/2022年12月9日): 多配置项的获取.
-    try:
-        return tmpConf[1]["gid"][str(group_id)][keyConf]
-    except KeyError:
-        return perhapsVal
+    with _CONF_LOCK:
+        tmpConf = _ensure_conf_loaded()
+        try:
+            return tmpConf[1]['gid'][str(group_id)][keyConf]
+        except KeyError:
+            return perhapsVal

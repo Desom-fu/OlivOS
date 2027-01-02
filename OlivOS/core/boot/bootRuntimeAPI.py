@@ -421,7 +421,7 @@ class BootContext(object):
         return handle
 
     def start_auxiliary_task(self, name, target, args=(), kwargs=None):
-        thread = threading.Thread(target=target, args=args, kwargs=kwargs or {})
+        thread = threading.Thread(target=target, args=args, kwargs=kwargs or {}, daemon=True)
         thread.start()
         self.components[name] = {
             'name': name,
